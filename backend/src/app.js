@@ -3,6 +3,7 @@ const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
 const authRoutes = require('./routes/authRoutes');
+const { router: paymentRoutes, razorpayWebhook } = require('./routes/paymentRoutes');
 const app = express();
 const {security,limit} = require('./middleware/security');
 const mongoose = require('mongoose');
@@ -11,6 +12,7 @@ app.set('trust proxy', Number(process.env.TRUST_PROXY || 0));
 
 const origins=(process.env.CORS_ORIGINS || 'http://localhost:5173,http://localhost:8080').split(',').map(s=>s.trim());
 app.use(cors({origin(origin,cb){cb(null,!origin || origins.includes(origin));},credentials:true,methods:['GET','POST','PUT','DELETE','OPTIONS']}));
+app.post('/api/payment/razorpay/webhook', express.raw({ type: 'application/json', limit: '32kb' }), razorpayWebhook);
 app.use(express.json({limit:'32kb'}));
 app.use(security);
 app.use('/api',limit());
@@ -22,6 +24,7 @@ app.get('/api/health', (req, res) => {
 
 // Authentication & Dealer Auth Routes
 app.use('/api/auth', authRoutes);
+app.use('/api/payment', paymentRoutes);
 app.use('/api/location', require('./routes/locationRoutes'));
 
 app.use('/api/dealers', require('./routes/dealerRoutes'));

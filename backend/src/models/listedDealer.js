@@ -1,3 +1,5 @@
+const { membershipExpiry } = require('./membership');
+
 // Older subscriptions stored only the active flag. Honor any recorded expiry.
 module.exports = function listedDealer() {
   return {
@@ -5,9 +7,6 @@ module.exports = function listedDealer() {
     isVerified: true,
     isProfileComplete: true,
     isSubscribed: true,
-    $or: [
-      { 'subscriptionDetails.expiresAt': { $exists: false } },
-      { 'subscriptionDetails.expiresAt': { $gt: new Date() } }
-    ]
+    $or: membershipExpiry()
   };
 };

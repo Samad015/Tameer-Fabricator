@@ -35,6 +35,11 @@ services:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
       ALLOW_DEMO_SUBSCRIPTIONS: "false"
+      RAZORPAY_MODE: ${RAZORPAY_MODE:-}
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
+      RAZORPAY_RETURN_ORIGIN: ${RAZORPAY_RETURN_ORIGIN:-}
     depends_on:
       mongo:
         condition: service_healthy

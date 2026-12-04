@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const { hashOtp } = require('../middleware/security');
 const User = require('../models/User');
 const Lead = require('../models/Lead');
+const { hasActiveMembership } = require('../models/membership');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const {
@@ -268,7 +269,7 @@ exports.verifyOtp = async (req, res) => {
         email: user.email,
         phone: user.phone,
         companyName: user.companyName,
-        isSubscribed: user.isSubscribed,
+        isSubscribed: hasActiveMembership(user),
         isProfileComplete: user.isProfileComplete
       }
     });
@@ -397,6 +398,7 @@ exports.completeProfile = async (req, res) => {
     const sanitizedUser = user.toJSON();
     delete sanitizedUser.password;
     delete sanitizedUser.otp;
+    sanitizedUser.isSubscribed = hasActiveMembership(user);
 
     return res.status(200).json({
       success: true,
@@ -465,7 +467,7 @@ exports.login = async (req, res) => {
         email: user.email,
         phone: user.phone,
         companyName: user.companyName,
-        isSubscribed: user.isSubscribed,
+        isSubscribed: hasActiveMembership(user),
         isProfileComplete: user.isProfileComplete
       }
     });
@@ -484,7 +486,7 @@ exports.getProfile = async (req, res) => {
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found in database' });
     }
-    return res.status(200).json({ success: true, user });
+    return res.status(200).json({ success: true, user: { ...user.toJSON(), isSubscribed: hasActiveMembership(user) } });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }

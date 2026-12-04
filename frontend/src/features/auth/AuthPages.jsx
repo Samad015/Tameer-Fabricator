@@ -1,11 +1,12 @@
 import { apiFetch } from '../../shared/api.js';
 import React, { useState, useEffect, useContext } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { AuthContext } from './AuthContext.jsx';
+import MembershipCheckout from '../workshop/MembershipCheckout.jsx';
 import { 
   Mail, Lock, User, Building2, MapPin, Phone, 
   Eye, EyeOff, Loader2, IndianRupee,
-  CreditCard, Sparkles, ArrowRight, AlertCircle, Check, X
+  ArrowRight, AlertCircle, Check, X
 } from 'lucide-react';
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
@@ -92,6 +93,7 @@ const FieldError = ({ message }) => {
 // ==========================================
 export function LoginPage() {
   const navigate = useNavigate();
+  const { state } = useLocation();
   const { loginSession } = useContext(AuthContext);
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -123,7 +125,9 @@ export function LoginPage() {
       if (data.success) {
         loginSession(data.token, data.user);
         
-        if (!data.user.isSubscribed) {
+        if (state?.resumeMembershipPayment) {
+          navigate('/complete-profile?payment=return', { replace: true });
+        } else if (!data.user.isSubscribed) {
           navigate('/complete-profile?step=subscribe');
         } else if (!data.user.isProfileComplete) {
           navigate('/complete-profile');
@@ -608,12 +612,12 @@ export function VerifyOtp() {
 // ==========================================
 export function CompleteProfilePage() {
   const navigate = useNavigate();
-  const { user, fetchUserSession } = useContext(AuthContext);
+  const { search } = useLocation();
+  const { user, loading: authLoading, fetchUserSession } = useContext(AuthContext);
+  const returningFromPayment = new URLSearchParams(search).get('payment') === 'return';
   const [loading, setLoading] = useState(false);
-  const [subscribing, setSubscribing] = useState(false);
   const [serverError, setServerError] = useState('');
 
-  const [addressQuery, setAddressQuery] = useState('');
   const [addressSuggestions, setAddressSuggestions] = useState([]);
   const [isSearchingAddress, setIsSearchingAddress] = useState(false);
 
@@ -631,31 +635,37 @@ export function CompleteProfilePage() {
     gstin: '',
     pan: ''
   });
+  const { address, location: selectedLocation } = formData;
 
   useEffect(() => {
-    if (!import.meta.env.VITE_GEOCODER_AUTOCOMPLETE_URL || addressQuery.trim().length < 3) {
-      setAddressSuggestions([]);
-      return;
-    }
+    if (!import.meta.env.VITE_GEOCODER_AUTOCOMPLETE_URL || selectedLocation || address.trim().length < 3) return;
 
-    const controller=new AbortController();
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       setIsSearchingAddress(true);
       try {
         const response = await apiFetch(
-          `${import.meta.env.VITE_GEOCODER_AUTOCOMPLETE_URL}?format=json&q=${encodeURIComponent(addressQuery)}&countrycodes=in&addressdetails=1&limit=5`, {signal:controller.signal}
+          `${import.meta.env.VITE_GEOCODER_AUTOCOMPLETE_URL}?format=json&q=${encodeURIComponent(address)}&countrycodes=in&addressdetails=1&limit=5`,
+          { signal: controller.signal }
         );
         const data = await response.json();
-        setAddressSuggestions(data);
+        if (!controller.signal.aborted) setAddressSuggestions(Array.isArray(data) ? data : []);
       } catch (err) {
-        if(err.name!=='AbortError')console.error('Address suggestion error:', err);
+        if (err.name !== 'AbortError') console.error('Address suggestion error:', err);
       } finally {
-        setIsSearchingAddress(false);
+        if (!controller.signal.aborted) setIsSearchingAddress(false);
       }
     }, 500);
 
-    return () => {clearTimeout(timer);controller.abort();};
-  }, [addressQuery]);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [address, selectedLocation]);
+
+  const handleAddressChange = (event) => {
+    const value = event.target.value;
+    setFormData((prev) => ({ ...prev, address: value, area: '', location: undefined }));
+    setAddressSuggestions([]);
+    setIsSearchingAddress(false);
+  };
 
   const handleSelectAddress = (item) => {
     const addr = item.address || {};
@@ -672,47 +682,29 @@ export function CompleteProfilePage() {
       pincode: addr.postcode || ''
     }));
 
-    setAddressQuery(item.display_name);
     setAddressSuggestions([]);
-  };
-
-  const handleActivateSubscription = async () => {
-    setSubscribing(true);
-    setServerError('');
-
-    try {
-      const response = await apiFetch(`${API_BASE}/api/auth/subscribe`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        }
-      });
-      const data = await response.json();
-
-      if (data.success) {
-        await fetchUserSession();
-      } else {
-        setServerError(data.message || 'Subscription failed.');
-      }
-    } catch (err) {
-      console.error('Subscription Error:', err);
-      setServerError('Failed to process subscription. Please try again.');
-    } finally {
-      setSubscribing(false);
-    }
+    setIsSearchingAddress(false);
   };
 
   const handleSubmitProfile = async (e) => {
     e.preventDefault();
     setServerError('');
 
-    if (!formData.city || !formData.pincode || !formData.perKgPrice) {
+    const workshopAddress = address.trim();
+    const city = formData.city.trim();
+    const pincode = formData.pincode.trim();
+    if (!workshopAddress) {
+      setServerError('Please enter your workshop address.');
+      return;
+    }
+
+    if (!city || !pincode || !formData.perKgPrice) {
       setServerError('Please fill out location details and per-kg shutter price.');
       return;
     }
 
-    if (!/^\d{6}$/.test(formData.pincode.trim())) {
-      setServerError('Pincode must be exactly 6 digits.');
+    if (!/^[1-9]\d{5}$/.test(pincode)) {
+      setServerError('Please enter a valid six-digit pincode.');
       return;
     }
 
@@ -736,6 +728,10 @@ export function CompleteProfilePage() {
 
     const payload = {
       ...formData,
+      address: workshopAddress,
+      city,
+      pincode,
+      location: selectedLocation ?? { source: 'manual' },
       pricingHighlight: formData.pricingDetails,
       services: formData.servicesOffered
     };
@@ -765,59 +761,25 @@ export function CompleteProfilePage() {
     }
   };
 
-  if (user && !user.isSubscribed) {
+  if (authLoading) {
     return (
-      <div className="min-h-[calc(100vh-5rem)] bg-slate-950 flex items-center justify-center p-4 py-12">
-        <div className="account-panel w-full max-w-xl bg-slate-900 border border-amber-500/30 rounded-2xl p-8 text-center shadow-2xl relative overflow-hidden">
-          <div className="absolute top-0 right-0 bg-amber-500 text-slate-950 font-bold text-xs uppercase px-3 py-1 rounded-bl-lg flex items-center gap-1">
-            <Sparkles size={14} /> Partner Tier
-          </div>
-
-          <div className="inline-flex p-4 bg-amber-500/10 rounded-full text-amber-500 mb-4 mt-2">
-            <CreditCard size={40} />
-          </div>
-
-          <h2 className="text-3xl font-bold text-white mb-2">Activate Partner Subscription</h2>
-          <p className="text-slate-400 text-sm mb-6 max-w-md mx-auto">
-            Unlock direct customer quote requests, lead management tools, and priority listing across your operational territory.
-          </p>
-
-          <div className="bg-slate-950 border border-slate-800 rounded-xl p-6 mb-6 text-left space-y-3">
-            <div className="flex justify-between items-center text-sm">
-              <span className="text-slate-400">Annual Workshop Membership</span>
-              <span className="text-white font-bold flex items-center"><IndianRupee size={15} /> 2,999 / year</span>
-            </div>
-            <div className="flex justify-between items-center text-sm border-t border-slate-800 pt-3">
-              <span className="text-slate-400">Lead Commission Fee</span>
-              <span className="text-emerald-400 font-semibold">0% Commission</span>
-            </div>
-          </div>
-
-          {serverError && (
-            <div className="mb-5 flex items-start gap-2 bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-semibold px-4 py-3 rounded-xl text-left">
-              <AlertCircle size={16} className="shrink-0 mt-0.5" />
-              <span>{serverError}</span>
-            </div>
-          )}
-
-          <button
-            onClick={handleActivateSubscription}
-            disabled={subscribing}
-            className="w-full bg-amber-500 hover:bg-amber-400 text-slate-950 py-4 rounded-xl font-bold uppercase tracking-wider transition shadow-lg flex items-center justify-center gap-2 disabled:opacity-60"
-          >
-            {subscribing ? (
-              <>
-                <Loader2 className="animate-spin" size={20} /> Processing Payment...
-              </>
-            ) : (
-              <>
-                Pay ₹2,999 & Activate Partner Account <ArrowRight size={18} />
-              </>
-            )}
-          </button>
-        </div>
+      <div role="status" className="min-h-[calc(100vh-5rem)] bg-slate-950 flex items-center justify-center gap-3">
+        <Loader2 aria-hidden="true" className="animate-spin text-amber-500" size={24} />
+        <p className="text-sm text-slate-400">Loading your workshop…</p>
       </div>
     );
+  }
+
+  if (!user) {
+    return <Navigate to="/login" replace state={returningFromPayment ? { resumeMembershipPayment: true } : null} />;
+  }
+
+  if (returningFromPayment || !user.isSubscribed) {
+    return <MembershipCheckout returningFromPayment={returningFromPayment} refreshSession={fetchUserSession} />;
+  }
+
+  if (user.isProfileComplete) {
+    return <Navigate to="/my-workshop" replace />;
   }
 
   return (
@@ -827,7 +789,7 @@ export function CompleteProfilePage() {
         <p className="text-center text-slate-400 text-sm mb-8">Provide your manufacturing details so customers can request precise shutter quotes</p>
 
         {serverError && (
-          <div className="mb-6 flex items-start gap-2 bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-semibold px-4 py-3 rounded-xl">
+          <div role="alert" className="mb-6 flex items-start gap-2 bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-semibold px-4 py-3 rounded-xl">
             <AlertCircle size={16} className="shrink-0 mt-0.5" />
             <span>{serverError}</span>
           </div>
@@ -864,14 +826,19 @@ export function CompleteProfilePage() {
           </div>
 
           <div className="relative">
-            <label className="block text-xs uppercase tracking-wider text-slate-400 font-bold mb-2">Workshop Address & Location Lookup</label>
+            <label htmlFor="workshop-address" className="block text-xs uppercase tracking-wider text-slate-400 font-bold mb-2">Workshop Address *</label>
             <div className="relative">
               <MapPin size={18} className="absolute left-4 top-1/2 -translate-y-1/2 text-amber-500" />
               <input
+                id="workshop-address"
+                name="address"
                 type="text"
-                placeholder="Start typing your shop address or area..."
-                value={addressQuery}
-                onChange={(e) => setAddressQuery(e.target.value)}
+                placeholder="Street address, building, or landmark"
+                autoComplete="street-address"
+                value={address}
+                onChange={handleAddressChange}
+                maxLength={5000}
+                required
                 className="w-full bg-slate-800/60 border border-slate-700 rounded-lg pl-11 pr-10 py-3.5 text-white placeholder-slate-500 text-sm focus:outline-none focus:border-amber-500"
               />
               {isSearchingAddress && (

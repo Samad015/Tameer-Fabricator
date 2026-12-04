@@ -17,15 +17,20 @@ const userSchema = new mongoose.Schema({
   otpExpires: { type: Date },
   otpAttempts: { type: Number, default: 0 }, // Brute-force protection counter
 
-  // 3. Subscription Management (₹999/month tracking)
+  // 3. Workshop membership and the dealer's current Razorpay checkout
   isSubscribed: { type: Boolean, default: false },
   subscriptionDetails: {
     planAmount: { type: Number, default: 999 },
     paymentId: { type: String },
     orderId: { type: String },
+    paymentLinkId: { type: String },
     paymentMethod: { type: String, default: 'Demo/Razorpay' },
     subscribedAt: { type: Date },
     expiresAt: { type: Date }
+  },
+  membershipCheckout: {
+    reference: String,
+    expiresAt: Date
   },
 
   // 4. Workshop & Business Profile (Completed on Step 4)
@@ -64,7 +69,8 @@ const userSchema = new mongoose.Schema({
   isCorporate: { type: Boolean, default: false },
   isVerified: { type: Boolean, default: false } // Admin verification status
 
-}, { timestamps: true, toJSON: {transform(doc,ret) { for(const key of ['password','otp','otpExpires','otpAttempts','otpPurpose','tokenVersion','bankName','accountNumber','ifsc','accountHolderName']) delete ret[key]; return ret; }} });
+}, { timestamps: true, toJSON: {transform(doc,ret) { for(const key of ['password','otp','otpExpires','otpAttempts','otpPurpose','tokenVersion','bankName','accountNumber','ifsc','accountHolderName','membershipCheckout']) delete ret[key]; return ret; }} });
 userSchema.index({role:1,isSubscribed:1,isProfileComplete:1,city:1});
+userSchema.index({ 'membershipCheckout.reference': 1 }, { unique: true, sparse: true });
 
 module.exports = mongoose.model('User', userSchema);

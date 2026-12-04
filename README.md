@@ -60,6 +60,17 @@ GPS city lookup defaults to OpenStreetMap Nominatim with rounded coordinates. Se
 
 The public Nominatim service prohibits autocomplete and requires application identification, caching and at most one request per second: https://operations.osmfoundation.org/policies/nominatim/ . Select a provider suitable for production traffic and comply with its terms. Do not send private street-address text to the public endpoint. OpenStreetMap attribution must remain visible wherever its results or maps are displayed.
 
+## Razorpay workshop membership
+
+Dealers pay ₹2,999 INR for 365 days of membership and return to the app to complete onboarding. Dealers pay again when their membership expires. The backend creates a hosted Payment Link for each dealer checkout and activates the membership only after Razorpay confirms a full captured payment for that reference.
+
+1. In an HTTPS staging environment with a separate database, set the backend variables `RAZORPAY_MODE=test`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` and `RAZORPAY_RETURN_ORIGIN`. Use the frontend HTTPS origin with no path for the return origin. Use the matching test keys and keep secret values in the deployment environment.
+2. In Razorpay Test Mode, add the backend HTTPS URL ending in `/api/payment/razorpay/webhook` and subscribe to `payment_link.paid`. Use the same webhook secret in the Razorpay dashboard and on the backend.
+3. As a test dealer, open checkout, complete a test payment and verify that membership activates and the workshop profile can be completed. Confirm abandoned checkout stays unpaid and that returning to the app or receiving the event twice leaves the activation date unchanged.
+4. Configure the production webhook in Razorpay Live Mode and set the matching live backend values with `RAZORPAY_MODE=live` and the production frontend origin. Keep test and live accounts and databases separate.
+
+[Razorpay Payment Links](https://razorpay.com/docs/payments/payment-links/) · [Razorpay webhooks](https://razorpay.com/docs/webhooks/validate-test/)
+
 ## Validation
 
 ```sh
@@ -71,8 +82,7 @@ The security regression suite uses temporary HTTP listeners and mocked database 
 
 ## Release dependencies and limits
 
-- Payment processing was a demo that enabled subscriptions from client requests. It is blocked in production. Connect a real payment provider with server-side signature, amount, order and replay verification before accepting subscriptions. Development simulation requires the explicit `ALLOW_DEMO_SUBSCRIPTIONS=true` backend setting.
-- Existing subscribed dealers need a valid `subscriptionDetails.expiresAt` to appear in public results. Audit existing records and migrate verified payment expiry data; do not invent subscriptions.
+- Existing memberships with a recorded expiry are active until that date. Older active records without an expiry keep their existing access. Audit existing records and migrate verified expiry data where available.
 - Pre-change pending OTPs must be reissued because codes are now hashed. Password resets invalidate older session versions; ordinary logout clears the browser cookie.
 - Rate limiting and geocoder cache are process-local. Use a shared store or gateway limits before running multiple backend replicas. The supplied deployment targets one backend replica.
 - Lead and dealer listings are capped at 100. Add pagination before larger datasets need it.
