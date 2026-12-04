@@ -127,9 +127,7 @@ export function LoginPage() {
         
         if (state?.resumeMembershipPayment) {
           navigate('/complete-profile?payment=return', { replace: true });
-        } else if (!data.user.isSubscribed) {
-          navigate('/complete-profile?step=subscribe');
-        } else if (!data.user.isProfileComplete) {
+        } else if (!data.user.isSubscribed || !data.user.isProfileComplete) {
           navigate('/complete-profile');
         } else {
           navigate('/my-workshop');

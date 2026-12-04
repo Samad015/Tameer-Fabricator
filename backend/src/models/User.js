@@ -19,18 +19,27 @@ const userSchema = new mongoose.Schema({
 
   // 3. Workshop membership and the dealer's current Razorpay checkout
   isSubscribed: { type: Boolean, default: false },
+  earlyAccessStartedAt: Date,
   subscriptionDetails: {
-    planAmount: { type: Number, default: 999 },
+    planAmount: Number,
     paymentId: { type: String },
     orderId: { type: String },
     paymentLinkId: { type: String },
-    paymentMethod: { type: String, default: 'Demo/Razorpay' },
+    paymentMethod: String,
     subscribedAt: { type: Date },
     expiresAt: { type: Date }
   },
   membershipCheckout: {
     reference: String,
-    expiresAt: Date
+    expiresAt: Date,
+    amountPaise: Number
+  },
+  membershipContribution: {
+    amountPaise: Number,
+    paymentId: String,
+    orderId: String,
+    paymentLinkId: String,
+    paidAt: Date
   },
 
   // 4. Workshop & Business Profile (Completed on Step 4)

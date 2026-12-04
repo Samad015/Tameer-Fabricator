@@ -60,13 +60,13 @@ GPS city lookup defaults to OpenStreetMap Nominatim with rounded coordinates. Se
 
 The public Nominatim service prohibits autocomplete and requires application identification, caching and at most one request per second: https://operations.osmfoundation.org/policies/nominatim/ . Select a provider suitable for production traffic and comply with its terms. Do not send private street-address text to the public endpoint. OpenStreetMap attribution must remain visible wherever its results or maps are displayed.
 
-## Razorpay workshop membership
+## Workshop early access and Razorpay
 
-Dealers pay ₹2,999 INR for 365 days of membership and return to the app to complete onboarding. Dealers pay again when their membership expires. The backend creates a hosted Payment Link for each dealer checkout and activates the membership only after Razorpay confirms a full captured payment for that reference.
+Verified dealers can start the free trial immediately and complete their workshop profile. Early access has no scheduled end or automatic charges. Dealers can optionally contribute ₹1 or more through Razorpay. When in-app checkout is configured, a captured payment also starts free access and records the contribution against the dealer account. With no API credentials, the same option opens the Tameer Fabricators Razorpay.me page. Contributions made there appear in the Razorpay dashboard.
 
-1. In an HTTPS staging environment with a separate database, set the backend variables `RAZORPAY_MODE=test`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` and `RAZORPAY_RETURN_ORIGIN`. Use the frontend HTTPS origin with no path for the return origin. Use the matching test keys and keep secret values in the deployment environment.
+1. To enable checkout linked to dealer accounts, set `RAZORPAY_MODE=test`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` and `RAZORPAY_RETURN_ORIGIN` in an HTTPS staging environment with a separate database. Use the frontend HTTPS origin with no path for the return origin. Use the matching test keys and keep secret values in the deployment environment.
 2. In Razorpay Test Mode, add the backend HTTPS URL ending in `/api/payment/razorpay/webhook` and subscribe to `payment_link.paid`. Use the same webhook secret in the Razorpay dashboard and on the backend.
-3. As a test dealer, open checkout, complete a test payment and verify that membership activates and the workshop profile can be completed. Confirm abandoned checkout stays unpaid and that returning to the app or receiving the event twice leaves the activation date unchanged.
+3. As a test dealer, verify that free signup works without making a payment. Use a separate test dealer to contribute ₹1 through Razorpay and verify that payment starts early access and records one contribution for that account. Confirm a repeated event leaves the contribution and activation date unchanged.
 4. Configure the production webhook in Razorpay Live Mode and set the matching live backend values with `RAZORPAY_MODE=live` and the production frontend origin. Keep test and live accounts and databases separate.
 
 [Razorpay Payment Links](https://razorpay.com/docs/payments/payment-links/) · [Razorpay webhooks](https://razorpay.com/docs/webhooks/validate-test/)

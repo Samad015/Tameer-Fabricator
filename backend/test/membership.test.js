@@ -21,10 +21,14 @@ const linkId = 'plink_TestMembership';
 const paymentId = 'pay_TestMembership';
 const orderId = 'order_TestMembership';
 const checkoutUrl = 'https://rzp.io/test-membership';
-const membershipAmount = 299900;
+const paymentUrl = 'https://razorpay.me/@tameerfabricators9858';
+const contributionAmount = 5250;
+const legacyMembershipAmount = 299900;
 const paidAt = Math.floor((Date.now() - 300000) / 1000);
 const reference = 'tameer_6123456789abcdef0123456789abcdef';
 const checkoutPath = '/api/payment/membership/checkout';
+const freePath = '/api/payment/membership/free';
+const optionsPath = '/api/payment/membership/options';
 const statusPath = '/api/payment/membership/status';
 const webhookPath = '/api/payment/razorpay/webhook';
 let server;
@@ -81,9 +85,9 @@ function mockMembershipStore(t, ...users) {
     const user = find(query);
     if (!user) return null;
     const activeFilter = query.$nor?.[0];
-    const activeAfter = activeFilter?.$or[1]['subscriptionDetails.expiresAt'].$gt;
+    const activeAfter = activeFilter?.$or.find(filter => filter['subscriptionDetails.expiresAt']?.$gt)?.['subscriptionDetails.expiresAt'].$gt;
     const expiresAt = user.subscriptionDetails?.expiresAt;
-    if (activeFilter?.isSubscribed && user.isSubscribed && (expiresAt === undefined || expiresAt > activeAfter)) return null;
+    if (activeFilter?.isSubscribed && user.isSubscribed && (user.earlyAccessStartedAt || expiresAt === undefined || expiresAt > activeAfter)) return null;
     user.set(update.$set);
     return copy(user);
   });
@@ -91,6 +95,8 @@ function mockMembershipStore(t, ...users) {
     const user = find(query);
     if (!user) return { modifiedCount: 0 };
     if (update.$set) user.set(update.$set);
+    const startedAt = update.$min?.earlyAccessStartedAt;
+    if (startedAt && (!user.earlyAccessStartedAt || startedAt < user.earlyAccessStartedAt)) user.earlyAccessStartedAt = startedAt;
     if (update.$unset?.membershipCheckout) user.set('membershipCheckout', undefined);
     return { modifiedCount: 1 };
   });
@@ -122,13 +128,13 @@ function signWebhook(raw) {
   return createHmac('sha256', env.RAZORPAY_WEBHOOK_SECRET).update(raw).digest('hex');
 }
 
-function payLink(reference, fields = {}) {
+function payLink(reference, amount = contributionAmount, fields = {}) {
   return {
     id: linkId,
     order_id: orderId,
     reference_id: reference,
-    amount: membershipAmount,
-    amount_paid: membershipAmount,
+    amount,
+    amount_paid: amount,
     accept_partial: false,
     currency: 'INR',
     short_url: checkoutUrl,
@@ -137,15 +143,15 @@ function payLink(reference, fields = {}) {
   };
 }
 
-function paidEvent(reference, paymentFields = {}, linkFields = {}) {
+function paidEvent(reference, amount = contributionAmount, paymentFields = {}, linkFields = {}) {
   return {
     event: 'payment_link.paid',
     payload: {
-      payment_link: { entity: payLink(reference, linkFields) },
+      payment_link: { entity: payLink(reference, amount, linkFields) },
       payment: { entity: {
         id: paymentId,
         order_id: orderId,
-        amount: membershipAmount,
+        amount,
         amount_refunded: 0,
         currency: 'INR',
         status: 'captured',
@@ -162,86 +168,154 @@ function webhook(event, signature) {
   return post(webhookPath, { raw, headers: { 'x-razorpay-signature': signature ?? signWebhook(raw) } });
 }
 
-test('checkout stays unavailable without provider credentials', async t => {
-  delete process.env.RAZORPAY_KEY_SECRET;
-  t.after(() => { process.env.RAZORPAY_KEY_SECRET = env.RAZORPAY_KEY_SECRET; });
-  mockUsers(t, dealer());
-  const provider = mockGateway(t, () => assert.fail('Checkout must not contact an unconfigured provider.'));
+function checkout(id = dealerId, amountPaise = contributionAmount, fields = {}) {
+  return post(checkoutPath, { id, payload: { amountPaise, ...fields } });
+}
 
-  const response = await post(checkoutPath, { id: dealerId });
+function removeGatewayConfig(t) {
+  const settings = Object.keys(env).filter(key => key.startsWith('RAZORPAY_'));
+  for (const key of settings) delete process.env[key];
+  t.after(() => {
+    for (const key of settings) process.env[key] = env[key];
+  });
+}
 
-  assert.equal(response.status, 503);
-  assert.equal((await response.json()).success, false);
+function reservation(amountPaise = contributionAmount) {
+  return { reference, amountPaise, expiresAt: new Date(Date.now() + 60000) };
+}
+
+async function assertStatus(id, state, payload) {
+  const response = await post(statusPath, { id, payload });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { success: true, ...state });
+}
+
+test('public payment options show the minimum and direct link with or without gateway configuration', async t => {
+  const provider = mockGateway(t, () => assert.fail('Reading payment options should not contact Razorpay.'));
+  const expected = { success: true, minimumContributionPaise: 100, paymentUrl };
+  const configured = await requestApp(origin + optionsPath);
+  assert.equal(configured.status, 200);
+  assert.deepEqual(await configured.json(), { ...expected, checkoutAvailable: true });
+
+  removeGatewayConfig(t);
+  const unconfigured = await requestApp(origin + optionsPath);
+  assert.equal(unconfigured.status, 200);
+  assert.deepEqual(await unconfigured.json(), { ...expected, checkoutAvailable: false });
   assert.equal(provider.mock.callCount(), 0);
 });
 
-test('membership routes require a verified dealer session', async t => {
-  mockMembershipStore(t, dealer(dealerId, { isVerified: false }), dealer(otherDealerId, { role: 'customer' }));
-  const provider = mockGateway(t, () => assert.fail('Rejected sessions must not contact Razorpay.'));
+test('a verified dealer can start free without provider credentials', async t => {
+  removeGatewayConfig(t);
+  const owner = dealer();
+  mockMembershipStore(t, owner);
+  const provider = mockGateway(t, () => assert.fail('Unconfigured checkout and free access should not contact Razorpay.'));
 
-  for (const path of [checkoutPath, statusPath]) {
-    assert.equal((await post(path)).status, 401);
-    assert.equal((await post(path, { id: dealerId })).status, 401);
-    assert.equal((await post(path, { id: otherDealerId })).status, 403);
+  const unavailable = await checkout();
+  assert.equal(unavailable.status, 503);
+  assert.equal((await unavailable.json()).success, false);
+  const response = await post(freePath, { id: dealerId });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { success: true, active: true });
+  const startedAt = owner.earlyAccessStartedAt.getTime();
+
+  const repeat = await post(freePath, { id: dealerId });
+  assert.equal(repeat.status, 200);
+  assert.equal(owner.earlyAccessStartedAt.getTime(), startedAt);
+  assert.equal(owner.membershipContribution?.paymentId, undefined);
+  await assertStatus(dealerId, { active: true, pending: false, paid: false });
+  assert.equal(provider.mock.callCount(), 0);
+});
+
+test('membership actions require a verified dealer session', async t => {
+  mockMembershipStore(t, dealer(dealerId, { isVerified: false }), dealer(otherDealerId, { role: 'customer' }));
+  const provider = mockGateway(t, () => assert.fail('Rejected sessions should not contact Razorpay.'));
+
+  for (const path of [checkoutPath, statusPath, freePath]) {
+    const payload = path === checkoutPath ? { amountPaise: contributionAmount } : {};
+    assert.equal((await post(path, { payload })).status, 401);
+    assert.equal((await post(path, { id: dealerId, payload })).status, 401);
+    assert.equal((await post(path, { id: otherDealerId, payload })).status, 403);
   }
   assert.equal(provider.mock.callCount(), 0);
 });
 
-test('checkout stores the signed-in dealer reference and uses the server amount', async t => {
+test('checkout rejects invalid contribution amounts before creating links', async t => {
   const owner = dealer();
-  const other = dealer(otherDealerId, { isSubscribed: true });
+  mockMembershipStore(t, owner);
+  const provider = mockGateway(t, () => assert.fail('Invalid amounts should not reach Razorpay.'));
+
+  for (const payload of [{}, { amountPaise: 99 }, { amountPaise: 100.5 }, { amountPaise: '100' }, { amountPaise: null }]) {
+    const response = await post(checkoutPath, { id: dealerId, payload });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).success, false);
+  }
+  assert.equal(provider.mock.callCount(), 0);
+  assert.equal(owner.membershipCheckout?.reference, undefined);
+});
+
+test('checkout binds the stored amount to the signed-in dealer and offers to resume an existing link', async t => {
+  const owner = dealer();
+  const other = dealer(otherDealerId, { isSubscribed: true, earlyAccessStartedAt: new Date() });
   mockMembershipStore(t, owner, other);
   let link;
   const provider = mockGateway(t, (url, options) => {
     assert.equal(url.pathname, '/v1/payment_links');
     if (options.method === 'GET') {
-      const reference = url.searchParams.get('reference_id');
-      assert.ok(reference);
-      return { payment_links: link?.reference_id === reference ? [link] : [] };
+      const lookup = url.searchParams.get('reference_id');
+      assert.ok(lookup);
+      return { payment_links: link?.reference_id === lookup ? [link] : [] };
     }
     assert.equal(options.method, 'POST');
     const body = JSON.parse(options.body);
-    assert.equal(body.amount, membershipAmount);
+    assert.equal(body.amount, contributionAmount);
     assert.equal(body.currency, 'INR');
     assert.equal(body.accept_partial, false);
     assert.equal(body.callback_url, 'https://example.com/complete-profile?payment=return');
     assert.match(body.reference_id, /^tameer_[a-f\d]{32}$/);
-    link = payLink(body.reference_id, { amount_paid: 0, status: 'created' });
+    link = payLink(body.reference_id, body.amount, { amount_paid: 0, status: 'created' });
     return link;
   });
 
-  const response = await post(checkoutPath, { id: dealerId, payload: { userId: otherDealerId, amount: 1 } });
+  const response = await checkout(dealerId, contributionAmount, { userId: otherDealerId });
   assert.equal(response.status, 200);
   const result = await response.json();
   assert.equal(result.success, true);
   assert.equal(result.active, false);
   assert.equal(result.checkoutUrl, checkoutUrl);
   assert.equal(owner.membershipCheckout.reference, link.reference_id);
+  assert.equal(owner.membershipCheckout.amountPaise, contributionAmount);
   assert.equal(other.membershipCheckout?.reference, undefined);
-  const second = await post(checkoutPath, { id: dealerId });
-  assert.equal((await second.json()).checkoutUrl, checkoutUrl);
+
+  const same = await checkout();
+  assert.equal(same.status, 200);
+  assert.equal((await same.json()).checkoutUrl, checkoutUrl);
+  const different = await checkout(dealerId, contributionAmount + 100);
+  assert.equal(different.status, 409);
+  const conflict = await different.json();
+  assert.equal(conflict.success, false);
+  assert.equal(conflict.checkoutUrl, checkoutUrl);
+  assert.equal(conflict.amountPaise, contributionAmount);
+  assert.ok(conflict.message);
   assert.equal(provider.mock.calls.filter(call => call.arguments[1].method === 'POST').length, 1);
 
-  const ownStatus = await post(statusPath, { id: dealerId, payload: { userId: otherDealerId } });
-  assert.deepEqual(await ownStatus.json(), { success: true, active: false, pending: true });
-  const otherStatus = await post(statusPath, { id: otherDealerId, payload: { userId: dealerId } });
-  assert.equal((await otherStatus.json()).active, true);
+  await assertStatus(dealerId, { active: false, pending: true, paid: false }, { userId: otherDealerId });
+  await assertStatus(otherDealerId, { active: true, pending: false, paid: false }, { userId: dealerId });
 });
 
-test('provider checkout failure does not grant membership', async t => {
+test('provider checkout failure leaves early access and contribution inactive', async t => {
   const owner = dealer();
   mockMembershipStore(t, owner);
   mockGateway(t, () => new Response('', { status: 502 }));
 
-  const response = await post(checkoutPath, { id: dealerId });
+  const response = await checkout();
 
-  assert.equal(response.ok, false);
+  assert.equal(response.status, 502);
   assert.equal((await response.json()).success, false);
-  assert.equal(owner.isSubscribed, false);
-  assert.equal(owner.subscriptionDetails?.paymentId, undefined);
+  assert.equal(owner.earlyAccessStartedAt, undefined);
+  assert.equal(owner.membershipContribution?.paymentId, undefined);
 });
 
-test('an expired membership can renew after Razorpay creates a link but times out', async t => {
+test('a minimum contribution recovers the same link after a timeout and preserves old membership details', async t => {
   const previousExpiry = new Date(Date.now() - 60000);
   const owner = dealer(dealerId, {
     isSubscribed: true,
@@ -253,90 +327,146 @@ test('an expired membership can renew after Razorpay creates a link but times ou
     assert.equal(url.pathname, '/v1/payment_links');
     if (options.method === 'POST') {
       const body = JSON.parse(options.body);
-      link = payLink(body.reference_id, { amount_paid: 0, status: 'created' });
+      assert.equal(body.amount, 100);
+      link = payLink(body.reference_id, body.amount, { amount_paid: 0, status: 'created' });
       throw new DOMException('The provider response timed out.', 'TimeoutError');
     }
     assert.equal(url.searchParams.get('reference_id'), link.reference_id);
     return { payment_links: [link] };
   });
 
-  const response = await post(checkoutPath, { id: dealerId });
-
+  const response = await checkout(dealerId, 100);
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { success: true, active: false, checkoutUrl });
+  assert.equal((await response.json()).checkoutUrl, checkoutUrl);
   assert.deepEqual(provider.mock.calls.map(call => call.arguments[1].method), ['POST', 'GET']);
-  const [reservation] = User.findOneAndUpdate.mock.calls;
-  const activeFilter = reservation.arguments[0].$nor[0];
-  assert.equal(activeFilter.isSubscribed, true);
-  assert.deepEqual(activeFilter.$or[0], { 'subscriptionDetails.expiresAt': { $exists: false } });
-  assert.ok(activeFilter.$or[1]['subscriptionDetails.expiresAt'].$gt instanceof Date);
   assert.equal(owner.membershipCheckout.reference, link.reference_id);
-  assert.equal(owner.subscriptionDetails.expiresAt.getTime(), previousExpiry.getTime());
+  assert.equal(owner.earlyAccessStartedAt, undefined);
 
-  assert.equal((await webhook(paidEvent(link.reference_id))).status, 204);
-  assert.equal(owner.subscriptionDetails.paymentId, paymentId);
-  assert.equal(owner.subscriptionDetails.expiresAt.getTime(), paidAt * 1000 + 365 * 24 * 60 * 60 * 1000);
+  assert.equal((await webhook(paidEvent(link.reference_id, 100))).status, 204);
+  assert.ok(owner.earlyAccessStartedAt instanceof Date);
+  assert.equal(owner.membershipContribution.amountPaise, 100);
+  assert.equal(owner.subscriptionDetails.paymentId, 'pay_PreviousMembership');
+  assert.equal(owner.subscriptionDetails.expiresAt.getTime(), previousExpiry.getTime());
 });
 
-test('a webhook requires the original signed body and a matching fully captured payment', async t => {
-  const pending = dealer(dealerId, { membershipCheckout: { reference, expiresAt: new Date(Date.now() + 60000) } });
+test('a webhook requires the signed raw body and a fully captured contribution for the stored amount', async t => {
+  const pending = dealer(dealerId, { membershipCheckout: reservation() });
   const writes = mockMembershipStore(t, pending);
-  const provider = mockGateway(t, () => assert.fail('Webhook verification must not make an external request.'));
+  const provider = mockGateway(t, () => assert.fail('Webhook processing should not contact Razorpay.'));
 
   const paid = paidEvent(reference);
   const signatureForDifferentFormatting = signWebhook(JSON.stringify(paid));
   assert.equal((await webhook(paid, signatureForDifferentFormatting)).status, 400);
   for (const event of [
-    paidEvent(reference, { status: 'authorized', captured: false }),
-    paidEvent(reference, {}, { amount_paid: membershipAmount - 1 }),
+    paidEvent(reference, contributionAmount, { status: 'authorized', captured: false }),
+    paidEvent(reference, contributionAmount, {}, { amount_paid: contributionAmount - 1 }),
+    paidEvent(reference, contributionAmount + 100),
     paidEvent('tameer_7123456789abcdef0123456789abcdef')
   ]) {
     assert.equal((await webhook(event)).status, 204);
   }
 
-  assert.equal(pending.isSubscribed, false);
+  assert.equal(pending.earlyAccessStartedAt, undefined);
+  assert.equal(pending.membershipContribution?.paymentId, undefined);
   assert.equal(writes.mock.callCount(), 0);
   assert.equal(provider.mock.callCount(), 0);
 });
 
-test('a verified payment grants one annual membership and a replay leaves its expiry intact', async t => {
-  const pending = dealer(dealerId, { membershipCheckout: { reference, expiresAt: new Date(Date.now() + 60000) } });
+test('free access preserves a pending contribution and payment replay keeps the original access timestamp', async t => {
+  const pending = dealer(dealerId, { membershipCheckout: reservation() });
   const other = dealer(otherDealerId);
-  const writes = mockMembershipStore(t, pending, other);
-  const provider = mockGateway(t, () => assert.fail('The signed payment should activate without a provider request.'));
+  mockMembershipStore(t, pending, other);
+  const provider = mockGateway(t, () => assert.fail('Free access and signed payments do not require a provider request.'));
 
-  assert.equal((await webhook(paidEvent(reference))).status, 204);
-  assert.equal(pending.isSubscribed, true);
-  assert.equal(pending.subscriptionDetails.paymentId, paymentId);
-  assert.equal(pending.subscriptionDetails.planAmount, 2999);
-  assert.equal(pending.subscriptionDetails.subscribedAt.getTime(), paidAt * 1000);
-  const expiresAt = pending.subscriptionDetails.expiresAt.getTime();
-  assert.equal(expiresAt, paidAt * 1000 + 365 * 24 * 60 * 60 * 1000);
+  const free = await post(freePath, { id: dealerId });
+  assert.equal(free.status, 200);
+  const startedAt = pending.earlyAccessStartedAt.getTime();
+  assert.equal(pending.membershipCheckout.reference, reference);
+
+  const contributionPaidAt = Math.ceil(startedAt / 1000) + 1;
+  const event = paidEvent(reference, contributionAmount, { created_at: contributionPaidAt });
+  assert.equal((await webhook(event)).status, 204);
+  assert.equal(pending.membershipContribution.paymentId, paymentId);
+  assert.equal(pending.membershipContribution.amountPaise, contributionAmount);
+  assert.equal(pending.membershipContribution.paidAt.getTime(), contributionPaidAt * 1000);
+  assert.equal(pending.earlyAccessStartedAt.getTime(), startedAt);
+  assert.equal(pending.subscriptionDetails?.expiresAt, undefined);
   assert.equal(pending.membershipCheckout?.reference, undefined);
-  assert.equal(other.isSubscribed, false);
+  assert.equal(other.earlyAccessStartedAt, undefined);
 
-  assert.equal((await webhook(paidEvent(reference))).status, 204);
-  assert.equal(pending.subscriptionDetails.expiresAt.getTime(), expiresAt);
-  assert.equal(writes.mock.callCount(), 1);
+  const writes = User.updateOne.mock.callCount();
+  assert.equal((await webhook(event)).status, 204);
+  assert.equal(pending.earlyAccessStartedAt.getTime(), startedAt);
+  assert.equal(User.updateOne.mock.callCount(), writes);
+  await assertStatus(dealerId, { active: true, pending: false, paid: true });
   assert.equal(provider.mock.callCount(), 0);
 });
 
-test('signed-in status recovers a verified provider payment before the webhook arrives', async t => {
-  const pending = dealer(dealerId, { membershipCheckout: { reference, expiresAt: new Date(Date.now() + 60000) } });
-  const writes = mockMembershipStore(t, pending);
+test('signed-in status recovers a verified contribution before its webhook arrives', async t => {
+  const pending = dealer(dealerId, { membershipCheckout: reservation(), isSubscribed: true, earlyAccessStartedAt: new Date(paidAt * 1000 - 60000) });
+  mockMembershipStore(t, pending);
   mockGateway(t, url => {
     if (url.pathname === '/v1/payment_links') {
       assert.equal(url.searchParams.get('reference_id'), reference);
       return { payment_links: [payLink(reference)] };
     }
     assert.equal(url.pathname, `/v1/payment_links/${linkId}`);
-    return payLink(reference, { payments: [{ payment_id: paymentId, amount: membershipAmount, status: 'captured', created_at: paidAt }] });
+    return payLink(reference, contributionAmount, { payments: [{
+      payment_id: paymentId, amount: contributionAmount, status: 'captured', created_at: paidAt
+    }] });
   });
 
-  const response = await post(statusPath, { id: dealerId });
+  await assertStatus(dealerId, { active: true, pending: false, paid: true });
+  assert.equal(pending.membershipContribution.paymentId, paymentId);
+  assert.equal(pending.membershipContribution.amountPaise, contributionAmount);
+});
+
+test('an unpaid legacy link is never offered again and its later verified payment retains the old terms', async t => {
+  const pending = dealer(dealerId, { membershipCheckout: { reference, expiresAt: new Date(Date.now() + 60000) } });
+  mockMembershipStore(t, pending);
+  const provider = mockGateway(t, (url, options) => {
+    assert.equal(options.method, 'GET');
+    assert.equal(url.searchParams.get('reference_id'), reference);
+    return { payment_links: [payLink(reference, legacyMembershipAmount, { status: 'created', amount_paid: 0 })] };
+  });
+
+  const response = await checkout();
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).checkoutUrl, undefined);
+  assert.equal(pending.membershipCheckout.reference, reference);
+  assert.equal(provider.mock.callCount(), 1);
+
+  assert.equal((await webhook(paidEvent(reference, legacyMembershipAmount))).status, 204);
+  assert.equal(pending.earlyAccessStartedAt, undefined);
+  assert.equal(pending.membershipContribution?.paymentId, undefined);
+  assert.equal(pending.subscriptionDetails.paymentId, paymentId);
+  assert.equal(pending.subscriptionDetails.planAmount, legacyMembershipAmount / 100);
+  assert.equal(pending.subscriptionDetails.expiresAt.getTime(), paidAt * 1000 + 365 * 24 * 60 * 60 * 1000);
+  await assertStatus(dealerId, { active: true, pending: false, paid: true });
+});
+
+test('a closed legacy checkout can be replaced by a new optional contribution', async t => {
+  const pending = dealer(dealerId, { membershipCheckout: { reference, expiresAt: new Date(Date.now() + 60000) } });
+  mockMembershipStore(t, pending);
+  const provider = mockGateway(t, (url, options) => {
+    assert.equal(url.pathname, '/v1/payment_links');
+    if (options.method === 'GET') {
+      assert.equal(url.searchParams.get('reference_id'), reference);
+      return { payment_links: [payLink(reference, legacyMembershipAmount, { status: 'cancelled', amount_paid: 0 })] };
+    }
+    assert.equal(options.method, 'POST');
+    const body = JSON.parse(options.body);
+    assert.notEqual(body.reference_id, reference);
+    assert.equal(body.amount, contributionAmount);
+    return payLink(body.reference_id, contributionAmount, { id: 'plink_NewContribution', status: 'created', amount_paid: 0 });
+  });
+
+  const response = await checkout();
 
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { success: true, active: true, pending: false });
-  assert.equal(pending.subscriptionDetails.paymentId, paymentId);
-  assert.equal(writes.mock.callCount(), 1);
+  assert.equal((await response.json()).checkoutUrl, checkoutUrl);
+  assert.deepEqual(provider.mock.calls.map(call => call.arguments[1].method), ['GET', 'POST']);
+  assert.notEqual(pending.membershipCheckout.reference, reference);
+  assert.equal(pending.membershipCheckout.amountPaise, contributionAmount);
+  assert.equal(pending.earlyAccessStartedAt, undefined);
 });

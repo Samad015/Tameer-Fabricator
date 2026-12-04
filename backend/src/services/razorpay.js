@@ -42,14 +42,14 @@ function fetchLink(config, id) {
   return request(config, `payment_links/${id}`);
 }
 
-function createLink(config, { reference, expiresAt }, amount, currency) {
+function createLink(config, { reference, expiresAt, amountPaise }, currency) {
   return request(config, 'payment_links', {
     reference_id: reference,
-    amount,
+    amount: amountPaise,
     currency,
     accept_partial: false,
     expire_by: Math.floor(expiresAt.getTime() / 1000),
-    description: 'Tameer Fabricators annual workshop membership',
+    description: 'Optional contribution for Tameer Fabricators dealer early access',
     callback_url: config.callbackUrl,
     callback_method: 'get',
     notify: { sms: false, email: false },
