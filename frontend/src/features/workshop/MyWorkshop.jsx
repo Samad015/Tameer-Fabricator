@@ -1,6 +1,6 @@
 import { apiFetch } from '../../shared/api.js';
 import React, { useState, useEffect, useContext } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Navigate } from 'react-router-dom';
 import { AuthContext } from '../auth/AuthContext.jsx';
 import {
   Building2, MapPin, Phone, IndianRupee, Edit3, Check, X,
@@ -11,7 +11,6 @@ import {
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
 export default function MyWorkshop() {
-  const navigate = useNavigate();
   const { user, loading: authLoading, logout, fetchUserSession } = useContext(AuthContext);
 
   const [isEditingPrice, setIsEditingPrice] = useState(false);
@@ -22,14 +21,6 @@ export default function MyWorkshop() {
   const [unreadCount, setUnreadCount] = useState(0);
   const [leadsLoading, setLeadsLoading] = useState(true);
   const [leadsError, setLeadsError] = useState('');
-
-  // Redirect away only once the auth check has actually finished,
-  // otherwise we would bounce the dealer to /login during session restore.
-  useEffect(() => {
-    if (!authLoading && !user) {
-      navigate('/login');
-    }
-  }, [authLoading, user, navigate]);
 
   const fetchLeads = async (showSpinner = true) => {
     if (showSpinner) setLeadsLoading(true);
@@ -58,12 +49,12 @@ export default function MyWorkshop() {
   // Initial fetch + poll every 30s so new customer inquiries appear
   // without the dealer needing to reload the page.
   useEffect(() => {
-    if (!user) return;
+    if (authLoading || !user?.isSubscribed) return;
 
     fetchLeads();
     const interval = setInterval(() => fetchLeads(false), 30000);
     return () => clearInterval(interval);
-  }, [user]);
+  }, [authLoading, user]);
 
   const handleStartEditPrice = () => {
     setNewPrice(user?.perKgPrice || '');
@@ -132,7 +123,11 @@ export default function MyWorkshop() {
   }
 
   if (!user) {
-    return null;
+    return <Navigate to="/login" replace />;
+  }
+
+  if (!user.isSubscribed) {
+    return <Navigate to="/complete-profile" replace />;
   }
 
   return (
@@ -162,18 +157,6 @@ export default function MyWorkshop() {
             </button>
           </div>
         </div>
-
-        {!user.isSubscribed && (
-          <section className="bg-slate-900 border border-amber-500/30 rounded-2xl p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <h2 className="text-white font-bold">Free early access for dealers</h2>
-              <p className="text-sm text-slate-600 mt-1">Start free access to list your workshop and receive new quote requests.</p>
-            </div>
-            <Link to="/complete-profile" className="inline-flex items-center justify-center shrink-0 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm transition">
-              Start free trial
-            </Link>
-          </section>
-        )}
 
         {/* Workshop Details */}
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-8 shadow-2xl">

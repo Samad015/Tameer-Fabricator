@@ -1,17 +1,18 @@
-const MINIMUM_CONTRIBUTION_PAISE = 100;
-const CONTRIBUTION_CURRENCY = 'INR';
+const TRIAL_PRICE_PAISE = 100;
+const PAYMENT_CURRENCY = 'INR';
 
 function membershipExpiry(now = new Date()) {
   return [
-    { earlyAccessStartedAt: { $type: 'date' } },
-    { 'subscriptionDetails.expiresAt': { $exists: false } },
-    { 'subscriptionDetails.expiresAt': { $gt: now } }
+    { 'membershipContribution.paymentId': { $gt: '' } },
+    { 'subscriptionDetails.expiresAt': { $gt: now } },
+    { earlyAccessStartedAt: { $exists: false }, 'subscriptionDetails.expiresAt': { $exists: false } }
   ];
 }
 
 function hasActiveMembership(user, now = new Date()) {
   const expiry = user.subscriptionDetails?.expiresAt;
-  return Boolean(user.isSubscribed && (user.earlyAccessStartedAt || expiry === undefined || (expiry && new Date(expiry) > now)));
+  return Boolean(user.isSubscribed && (user.membershipContribution?.paymentId ||
+    (expiry && new Date(expiry) > now) || (user.earlyAccessStartedAt === undefined && expiry === undefined)));
 }
 
-module.exports = { MINIMUM_CONTRIBUTION_PAISE, CONTRIBUTION_CURRENCY, membershipExpiry, hasActiveMembership };
+module.exports = { TRIAL_PRICE_PAISE, PAYMENT_CURRENCY, membershipExpiry, hasActiveMembership };

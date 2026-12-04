@@ -12,7 +12,22 @@ test('rejects Mongo operator injection before DB access',async()=>{const r=await
 test('rejects untrusted mutating origin',async()=>{const r=await post('/api/contact',{name:'Test User',phone:'9876543210'},{Origin:'https://attacker.example'});assert.equal(r.status,403);});
 test('verified account cannot receive a token by resubmitting an OTP',async()=>{const original=User.findOne;User.findOne=async()=>({isVerified:true});try{const r=await post('/api/auth/verify-otp',{email:'test@example.com',otp:'123456'});assert.equal(r.status,400);assert.equal(r.headers.get('set-cookie'),null);}finally{User.findOne=original;}});
 test('expired JWT is rejected',async()=>{const token=jwt.sign({id:'123'},process.env.JWT_SECRET,{expiresIn:-1});const r=await fetch(origin+'/api/auth/me',{headers:{Cookie:`tameer_session=${token}`}});assert.equal(r.status,401);});
-test('subscription is never activated without verified payments in production',async()=>{const original=User.findById,env=process.env.NODE_ENV;process.env.NODE_ENV='production';User.findById=async()=>({isVerified:true,tokenVersion:0});try{const token=jwt.sign({id:'123'},process.env.JWT_SECRET);const r=await post('/api/auth/subscribe',{}, {Cookie:`tameer_session=${token}`});assert.equal(r.status,503);}finally{User.findById=original;process.env.NODE_ENV=env;}});
+test('the retired subscription endpoint cannot activate a workshop', async (t) => {
+  t.mock.method(User, 'findById', async () => ({ isVerified: true, tokenVersion: 0 }));
+  const token = jwt.sign({ id: '123' }, process.env.JWT_SECRET);
+  const response = await post('/api/auth/subscribe', {}, { Cookie: `tameer_session=${token}` });
+  assert.equal(response.status, 410);
+});
+test('an unpaid dealer cannot access membership-only workshop routes directly', async (t) => {
+  t.mock.method(User, 'findById', async () => ({
+    isVerified: true, tokenVersion: 0, isSubscribed: true, earlyAccessStartedAt: new Date()
+  }));
+  const token = jwt.sign({ id: '123' }, process.env.JWT_SECRET);
+  for (const [path, method] of [['complete-profile', 'PUT'], ['update-price', 'PUT'], ['my-leads', 'GET']]) {
+    const response = await fetch(`${origin}/api/auth/${path}`, { method, headers: { Cookie: `tameer_session=${token}` } });
+    assert.equal(response.status, 403);
+  }
+});
 test('public user serialization omits secrets and payout fields',()=>{const user=new User({name:'Test',email:'test@example.com',phone:'9876543210',password:'hash',otp:'secret',accountNumber:'123',tokenVersion:2});const data=user.toJSON();for(const key of ['password','otp','accountNumber','tokenVersion'])assert.equal(key in data,false);});
 test('invalid dealer IDs return 400 instead of database cast errors',async()=>{assert.equal((await fetch(origin+'/api/dealers/invalid')).status,400);});
 test('general callback persists normalized phone without a dealer',async()=>{const original=Lead.prototype.save;let record;Lead.prototype.save=async function(){record=this;return this;};try{const r=await post('/api/contact',{name:'Test User',phone:'+91 98765 43210',location:{city:'Bareilly',source:'manual'}});assert.equal(r.status,200);assert.equal(record.phone,'9876543210');assert.equal(record.dealer,undefined);assert.equal(record.location.city,'Bareilly');}finally{Lead.prototype.save=original;}});
@@ -39,7 +54,7 @@ test('city lookup uses the default provider when no URL is configured', async (t
 test('profile rejects non-text tax fields and blank required location', async () => {
   const original = User.findById;
   let saved = false;
-  User.findById = async () => ({isVerified:true,tokenVersion:0,name:'Test User',companyName:'Workshop',address:'Main Road',city:'Bareilly',pincode:'243001',save:async()=>{saved=true;}});
+  User.findById = async () => ({isVerified:true,isSubscribed:true,tokenVersion:0,name:'Test User',companyName:'Workshop',address:'Main Road',city:'Bareilly',pincode:'243001',save:async()=>{saved=true;}});
   try {
     const token = jwt.sign({id:'123'},process.env.JWT_SECRET);
     for (const body of [{gstin:123},{address:'   '},{city:'   '}]) {

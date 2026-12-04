@@ -50,7 +50,7 @@ cp .env.example .env
 docker compose up --build -d
 ```
 
-Open http://localhost:8080. MongoDB and the backend have no published host ports. Compose defaults to development mode for local HTTP cookie testing; demo subscriptions remain disabled. Production requires `NODE_ENV=production`, the exact HTTPS origin in `CORS_ORIGINS`, real email credentials, TLS termination in front of nginx, database backups and monitoring. Secure cookies require HTTPS. `TRUST_PROXY=1` assumes the included nginx is the only proxy directly reaching Express.
+Open http://localhost:8080. MongoDB and the backend have no published host ports. Compose defaults to development mode for local HTTP cookie testing. Production requires `NODE_ENV=production`, the exact HTTPS origin in `CORS_ORIGINS`, real email credentials, TLS termination in front of nginx, database backups and monitoring. Secure cookies require HTTPS. `TRUST_PROXY=1` assumes the included nginx is the only proxy directly reaching Express.
 
 Docker has not been executed in the authoring environment because the Docker CLI is unavailable. Validate on the deployment host with `docker compose config`, `docker compose up --build`, `docker compose ps` and an end-to-end inquiry before release. Image tags should be pinned to approved digests by the deployment pipeline.
 
@@ -60,13 +60,13 @@ GPS city lookup defaults to OpenStreetMap Nominatim with rounded coordinates. Se
 
 The public Nominatim service prohibits autocomplete and requires application identification, caching and at most one request per second: https://operations.osmfoundation.org/policies/nominatim/ . Select a provider suitable for production traffic and comply with its terms. Do not send private street-address text to the public endpoint. OpenStreetMap attribution must remain visible wherever its results or maps are displayed.
 
-## Workshop early access and Razorpay
+## Workshop trial and Razorpay
 
-Verified dealers can start the free trial immediately and complete their workshop profile. Early access has no scheduled end or automatic charges. Dealers can optionally contribute ₹1 or more through Razorpay. When in-app checkout is configured, a captured payment also starts free access and records the contribution against the dealer account. With no API credentials, the same option opens the Tameer Fabricators Razorpay.me page. Contributions made there appear in the Razorpay dashboard.
+Verified dealers pay ₹1 once through Razorpay to start the workshop membership trial. The server sets the amount and links the checkout to the dealer's account. A matching captured payment unlocks workshop setup and records the payment ID, amount and timestamp. Trial membership currently has no scheduled expiry or automatic renewal.
 
-1. To enable checkout linked to dealer accounts, set `RAZORPAY_MODE=test`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` and `RAZORPAY_RETURN_ORIGIN` in an HTTPS staging environment with a separate database. Use the frontend HTTPS origin with no path for the return origin. Use the matching test keys and keep secret values in the deployment environment.
+1. Set `RAZORPAY_MODE=test`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` and `RAZORPAY_RETURN_ORIGIN` in an HTTPS staging environment with a separate database. Use the frontend HTTPS origin with no path for the return origin. Use the matching test keys and keep secret values in the deployment environment.
 2. In Razorpay Test Mode, add the backend HTTPS URL ending in `/api/payment/razorpay/webhook` and subscribe to `payment_link.paid`. Use the same webhook secret in the Razorpay dashboard and on the backend.
-3. As a test dealer, verify that free signup works without making a payment. Use a separate test dealer to contribute ₹1 through Razorpay and verify that payment starts early access and records one contribution for that account. Confirm a repeated event leaves the contribution and activation date unchanged.
+3. As a test dealer, verify that a pending or abandoned checkout leaves workshop setup locked. Complete a ₹1 test payment and verify that it unlocks the workshop and records one payment for that account. Confirm a repeated event leaves the receipt and activation date unchanged.
 4. Configure the production webhook in Razorpay Live Mode and set the matching live backend values with `RAZORPAY_MODE=live` and the production frontend origin. Keep test and live accounts and databases separate.
 
 [Razorpay Payment Links](https://razorpay.com/docs/payments/payment-links/) · [Razorpay webhooks](https://razorpay.com/docs/webhooks/validate-test/)
@@ -82,7 +82,7 @@ The security regression suite uses temporary HTTP listeners and mocked database 
 
 ## Release dependencies and limits
 
-- Existing memberships with a recorded expiry are active until that date. Older active records without an expiry keep their existing access. Audit existing records and migrate verified expiry data where available.
+- Existing memberships with a recorded expiry are active until that date. Grandfathered memberships and accounts with a recorded captured launch payment retain access. Dealers who only started the earlier free-access flow must complete the paid trial.
 - Pre-change pending OTPs must be reissued because codes are now hashed. Password resets invalidate older session versions; ordinary logout clears the browser cookie.
 - Rate limiting and geocoder cache are process-local. Use a shared store or gateway limits before running multiple backend replicas. The supplied deployment targets one backend replica.
 - Lead and dealer listings are capped at 100. Add pagination before larger datasets need it.

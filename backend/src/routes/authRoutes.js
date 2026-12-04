@@ -7,17 +7,23 @@ const c = require('../controllers/authController');
 const auth = require('../middleware/verifyToken');
 const {limit,hashOtp} = require('../middleware/security');
 const {validateEmail,validatePassword} = require('../utils/validators');
+
+function requireMembership(req, res, next) {
+  if (!req.membershipActive) return res.status(403).json({ success: false, message: 'Activate your workshop membership with Razorpay to continue.' });
+  next();
+}
+
 router.use(limit(30, 15*60000));
 router.post('/register', c.register);
 router.post('/verify-otp', c.verifyOtp);
 router.post('/login', c.login);
 router.post('/logout', (req,res)=> {res.clearCookie('tameer_session',{httpOnly:true,secure:process.env.NODE_ENV==='production',sameSite:'lax',path:'/'});res.json({success:true});});
-router.post('/subscribe',auth,c.processSubscription);
-router.put('/complete-profile',auth,c.completeProfile);
+router.post('/subscribe', auth, (req, res) => res.status(410).json({ success: false, message: 'Use Razorpay checkout to activate your workshop membership.' }));
+router.put('/complete-profile',auth,requireMembership,c.completeProfile);
 router.get('/me',auth,c.getProfile);
 router.get('/profile',auth,c.getProfile);
-router.get('/my-leads',auth,c.getMyLeads);
-router.put('/update-price',auth,c.updatePrice);
+router.get('/my-leads',auth,requireMembership,c.getMyLeads);
+router.put('/update-price',auth,requireMembership,c.updatePrice);
 router.post('/forgot-password', async(req,res)=>{
   const check=validateEmail(req.body.email);
   if(!check.valid) return res.status(400).json({success:false,message:check.message});

@@ -1,9 +1,10 @@
 const { randomUUID } = require('node:crypto');
 const User = require('../models/User');
-const { CONTRIBUTION_CURRENCY, hasActiveMembership, membershipExpiry } = require('../models/membership');
+const { TRIAL_PRICE_PAISE, PAYMENT_CURRENCY, hasActiveMembership, membershipExpiry } = require('../models/membership');
 const razorpay = require('./razorpay');
 
 const OPEN_FOR_MS = 24 * 60 * 60 * 1000;
+const LINK_CREATION_GRACE_MS = 15 * 1000;
 const LEGACY_AMOUNT_PAISE = 299900;
 const LEGACY_TERM_DAYS = 365;
 const REFERENCE = /^tameer_[a-f\d]{32}$/;
@@ -19,13 +20,6 @@ function inactiveAccount(id) {
   return { _id: id, ...DEALER, $nor: [{ isSubscribed: true, $or: membershipExpiry() }] };
 }
 
-async function startFreeAccess(id) {
-  const user = await User.findOneAndUpdate(inactiveAccount(id), {
-    $set: { isSubscribed: true, earlyAccessStartedAt: new Date() }
-  }, { returnDocument: 'after' });
-  return Boolean(user || await account(id));
-}
-
 function clearCheckout(user) {
   return User.updateOne({ _id: user._id, 'membershipCheckout.reference': user.membershipCheckout.reference },
     { $unset: { membershipCheckout: 1 } });
@@ -34,7 +28,7 @@ function clearCheckout(user) {
 function matchesCheckout(link, checkout) {
   return typeof link?.id === 'string' && LINK_ID.test(link.id) && link.reference_id === checkout.reference &&
     link.amount === (checkout.amountPaise ?? LEGACY_AMOUNT_PAISE) &&
-    link.currency === CONTRIBUTION_CURRENCY && link.accept_partial === false;
+    link.currency === PAYMENT_CURRENCY && link.accept_partial === false;
 }
 
 async function settleCheckout(user, link, payment) {
@@ -60,7 +54,7 @@ async function settleCheckout(user, link, payment) {
     };
   } else {
     update.$set.membershipContribution = { ...receipt, amountPaise: payment.amount, paidAt };
-    update.$min = { earlyAccessStartedAt: paidAt };
+    update.$set.earlyAccessStartedAt = paidAt;
   }
   const updated = await User.updateOne({ _id: user._id, ...DEALER, 'membershipCheckout.reference': checkout.reference }, update);
   if (updated.modifiedCount === 1) return true;
@@ -105,18 +99,23 @@ async function membershipStatus(config, user) {
   };
 }
 
-async function startCheckout(config, id, amountPaise) {
+async function startCheckout(config, id) {
   let user = await account(id);
   if (!user) return null;
   if (hasActiveMembership(user)) return { active: true };
 
   if (user.membershipCheckout?.reference) {
-    const current = await readCheckout(config, user);
-    if (current.paid) return { active: hasActiveMembership(await account(id) || {}) };
-    if (!current.closed) {
-      return resumeCheckout(config, user, amountPaise, current.link);
+    let current = await readCheckout(config, user);
+    if (!current.paid && !current.closed) {
+      if (user.membershipCheckout.amountPaise === TRIAL_PRICE_PAISE) return presentTrialCheckout(config, user, current.link);
+      current = await closeSupersededCheckout(config, user, current.link);
     }
-    await clearCheckout(user);
+    if (current.paid) {
+      user = await account(id);
+      if (!user || hasActiveMembership(user)) return user ? { active: true } : null;
+    } else {
+      await clearCheckout(user);
+    }
   }
 
   const now = new Date();
@@ -127,7 +126,7 @@ async function startCheckout(config, id, amountPaise) {
     $set: { membershipCheckout: {
       reference: `tameer_${randomUUID().replaceAll('-', '')}`,
       expiresAt: new Date(now.getTime() + OPEN_FOR_MS),
-      amountPaise
+      amountPaise: TRIAL_PRICE_PAISE
     } }
   }, { returnDocument: 'after' });
 
@@ -136,17 +135,33 @@ async function startCheckout(config, id, amountPaise) {
   if (!user) return null;
   if (hasActiveMembership(user)) return { active: true };
   if (!user.membershipCheckout?.reference) throw new Error('Could not reserve the membership checkout.');
-  return resumeCheckout(config, user, amountPaise);
+  return presentTrialCheckout(config, user);
 }
 
-async function resumeCheckout(config, user, requestedAmount, link) {
+async function closeSupersededCheckout(config, user, link) {
   const checkout = user.membershipCheckout;
-  if (checkout.amountPaise === undefined) {
-    return { conflict: true, message: 'A previous checkout is still open. You can start your free trial now.' };
+  if (!link) {
+    const reservedAt = checkout.expiresAt.getTime() - OPEN_FOR_MS;
+    if (Date.now() - reservedAt < LINK_CREATION_GRACE_MS) throw new Error('A previous checkout is still being created.');
+    return { closed: true };
   }
+  try {
+    const cancelled = await razorpay.cancelLink(config, link.id);
+    if (cancelled.id === link.id && cancelled.status === 'cancelled' && matchesCheckout(cancelled, checkout)) return { closed: true };
+  } catch {
+    // The provider may have captured payment or completed a concurrent cancellation.
+  }
+  const current = await readCheckout(config, user);
+  if (current.paid || current.closed) return current;
+  throw new Error('Razorpay has not closed the previous checkout.');
+}
+
+async function presentTrialCheckout(config, user, link) {
+  const checkout = user.membershipCheckout;
+  if (checkout.amountPaise !== TRIAL_PRICE_PAISE) throw new Error('The previous checkout needs to be reconciled.');
   if (!link) {
     try {
-      link = await razorpay.createLink(config, checkout, CONTRIBUTION_CURRENCY);
+      link = await razorpay.createLink(config, checkout, PAYMENT_CURRENCY);
     } catch (error) {
       // Recover the reserved link if Razorpay processed a timed-out or concurrent request.
       const current = await readCheckout(config, user);
@@ -156,19 +171,15 @@ async function resumeCheckout(config, user, requestedAmount, link) {
     }
   }
   if (!matchesCheckout(link, checkout) || link.status !== 'created') {
-    throw new Error('Razorpay has not returned a payable contribution link.');
+    throw new Error('Razorpay has not returned a payable trial link.');
   }
-  const checkoutUrl = razorpay.checkoutUrl(link);
-  if (requestedAmount !== checkout.amountPaise) {
-    return { conflict: true, checkoutUrl, amountPaise: checkout.amountPaise, message: 'You already have a contribution checkout open for a different amount.' };
-  }
-  return { active: false, checkoutUrl };
+  return { active: false, checkoutUrl: razorpay.checkoutUrl(link) };
 }
 
 async function applyPaidWebhook(event) {
   const link = event.payload?.payment_link?.entity;
   const payment = event.payload?.payment?.entity;
-  if (!REFERENCE.test(link?.reference_id || '') || payment?.currency !== CONTRIBUTION_CURRENCY ||
+  if (!REFERENCE.test(link?.reference_id || '') || payment?.currency !== PAYMENT_CURRENCY ||
       payment.captured !== true || payment.amount_refunded !== 0 || !link.order_id || payment.order_id !== link.order_id) return;
 
   const user = await User.findOne({ ...DEALER, 'membershipCheckout.reference': link.reference_id });
@@ -178,4 +189,4 @@ async function applyPaidWebhook(event) {
   });
 }
 
-module.exports = { account, startFreeAccess, startCheckout, membershipStatus, applyPaidWebhook };
+module.exports = { account, startCheckout, membershipStatus, applyPaidWebhook };

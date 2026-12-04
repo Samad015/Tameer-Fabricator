@@ -280,53 +280,7 @@ exports.verifyOtp = async (req, res) => {
   }
 };
 
-// 3. PROCESS SUBSCRIPTION CONTROLLER
-exports.processSubscription = async (req, res) => {
-  try {
-    const userId = req.user.id || req.user._id;
-    const { paymentId, orderId, paymentMethod } = req.body;
-    if (process.env.NODE_ENV === 'production' || process.env.ALLOW_DEMO_SUBSCRIPTIONS !== 'true') return res.status(503).json({success:false,message:'Online subscriptions are not available yet. Contact us to activate your workshop.'});
-
-    const user = await User.findById(userId);
-    if (!user) {
-      return res.status(404).json({ success: false, message: 'User not found.' });
-    }
-
-    const subscribedAt = new Date();
-    const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-
-    user.isSubscribed = true;
-    user.subscriptionDetails = {
-      planAmount: 999,
-      paymentId: paymentId || `DEMO_PAY_${Date.now()}`,
-      orderId: orderId || `DEMO_ORD_${Date.now()}`,
-      paymentMethod: paymentMethod || 'Demo/Razorpay Modal',
-      subscribedAt,
-      expiresAt
-    };
-
-    await user.save();
-
-    return res.status(200).json({
-      success: true,
-      message: 'Subscription activated successfully for 30 days!',
-      user: {
-        id: user._id,
-        name: user.name,
-        email: user.email,
-        isSubscribed: user.isSubscribed,
-        isProfileComplete: user.isProfileComplete,
-        subscriptionDetails: user.subscriptionDetails
-      }
-    });
-
-  } catch (error) {
-    console.error('Subscription Error:', error);
-    return res.status(500).json({ success: false, message: error.message || 'Failed to activate subscription' });
-  }
-};
-
-// 4. COMPLETE DEALER PROFILE CONTROLLER
+// Complete dealer profile
 exports.completeProfile = async (req, res) => {
   try {
     const userId = req.user.id || req.user._id;

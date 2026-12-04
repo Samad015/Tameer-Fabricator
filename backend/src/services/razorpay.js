@@ -42,6 +42,11 @@ function fetchLink(config, id) {
   return request(config, `payment_links/${id}`);
 }
 
+function cancelLink(config, id) {
+  if (!LINK_ID.test(id)) throw new Error('Invalid Razorpay Payment Link ID.');
+  return request(config, `payment_links/${id}/cancel`, {});
+}
+
 function createLink(config, { reference, expiresAt, amountPaise }, currency) {
   return request(config, 'payment_links', {
     reference_id: reference,
@@ -49,7 +54,7 @@ function createLink(config, { reference, expiresAt, amountPaise }, currency) {
     currency,
     accept_partial: false,
     expire_by: Math.floor(expiresAt.getTime() / 1000),
-    description: 'Optional contribution for Tameer Fabricators dealer early access',
+    description: 'Tameer Fabricators workshop membership trial',
     callback_url: config.callbackUrl,
     callback_method: 'get',
     notify: { sms: false, email: false },
@@ -69,4 +74,4 @@ function checkoutUrl(link) {
   return url.href;
 }
 
-module.exports = { getConfig, findLink, fetchLink, createLink, validWebhook, checkoutUrl };
+module.exports = { getConfig, findLink, fetchLink, cancelLink, createLink, validWebhook, checkoutUrl };
