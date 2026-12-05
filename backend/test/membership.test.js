@@ -196,7 +196,7 @@ test('public options report the server trial price and gateway availability', as
   const expected = { success: true, trialPricePaise: trialAmount };
   const configured = await requestApp(origin + optionsPath);
   assert.equal(configured.status, 200);
-  assert.deepEqual(await configured.json(), { ...expected, checkoutAvailable: true });
+  assert.deepEqual(await configured.json(), { ...expected, checkoutAvailable: true, checkoutMode: 'test' });
 
   removeGatewayConfig(t);
   const unconfigured = await requestApp(origin + optionsPath);

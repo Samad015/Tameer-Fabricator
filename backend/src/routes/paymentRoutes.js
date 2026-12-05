@@ -10,10 +10,12 @@ const ineligible = { success: false, message: 'A verified dealer account is requ
 const retry = { success: false, message: 'Could not confirm the checkout. Please try again or check your payment status.' };
 
 router.get('/membership/options', (req, res) => {
+  const config = razorpay.getConfig();
   res.json({
     success: true,
     trialPricePaise: TRIAL_PRICE_PAISE,
-    checkoutAvailable: Boolean(razorpay.getConfig())
+    checkoutAvailable: Boolean(config),
+    ...(config && { checkoutMode: config.mode })
   });
 });
 

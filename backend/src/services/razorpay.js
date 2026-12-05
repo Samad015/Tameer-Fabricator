@@ -6,10 +6,12 @@ function getConfig() {
   const { RAZORPAY_MODE: mode, RAZORPAY_KEY_ID: keyId, RAZORPAY_KEY_SECRET: keySecret,
     RAZORPAY_WEBHOOK_SECRET: webhookSecret, RAZORPAY_RETURN_ORIGIN: origin } = process.env;
   const returnUrl = URL.parse(origin || '');
+  const localTestReturn = mode === 'test' && process.env.NODE_ENV !== 'production' &&
+    returnUrl?.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(returnUrl.hostname);
   if (!['test', 'live'].includes(mode) || !keyId?.startsWith(`rzp_${mode}_`) ||
-      !keySecret || !webhookSecret || !returnUrl || returnUrl.protocol !== 'https:' ||
+      !keySecret || !webhookSecret || !returnUrl || (returnUrl.protocol !== 'https:' && !localTestReturn) ||
       returnUrl.href !== `${returnUrl.origin}/`) return null;
-  return { keyId, keySecret, webhookSecret, callbackUrl: `${returnUrl.origin}/complete-profile?payment=return` };
+  return { mode, keyId, keySecret, webhookSecret, callbackUrl: `${returnUrl.origin}/complete-profile?payment=return` };
 }
 
 async function request(config, path, body) {

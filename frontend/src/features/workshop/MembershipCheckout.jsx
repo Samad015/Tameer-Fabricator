@@ -16,6 +16,7 @@ function hostedCheckoutUrl(value) {
 export default function MembershipCheckout({ returningFromPayment, refreshSession }) {
   const navigate = useNavigate();
   const [checkout, setCheckout] = useState('loading');
+  const [testMode, setTestMode] = useState(false);
   const [action, setAction] = useState(returningFromPayment ? 'status' : null);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
@@ -37,6 +38,7 @@ export default function MembershipCheckout({ returningFromPayment, refreshSessio
         if (controller.signal.aborted) return;
         const ready = response.ok && data.success === true &&
           data.checkoutAvailable === true && data.trialPricePaise === TRIAL_PRICE_PAISE;
+        setTestMode(ready && data.checkoutMode === 'test');
         setCheckout(ready ? 'ready' : 'unavailable');
       } catch {
         if (!controller.signal.aborted) setCheckout('unavailable');
@@ -116,6 +118,10 @@ export default function MembershipCheckout({ returningFromPayment, refreshSessio
         </section>
 
         <p className="text-sm text-slate-600 mb-4">Pay once to activate the trial. Monthly or annual plans may be offered later, with no automatic charges.</p>
+
+        {testMode && (
+          <p className="mb-4 text-sm text-slate-600">Razorpay is in Test Mode. Choose Netbanking in checkout to simulate a payment. UPI QR payments require Live Mode.</p>
+        )}
 
         <button
           type="button"
