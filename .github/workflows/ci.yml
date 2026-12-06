@@ -1,0 +1,64 @@
+name: Application checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend tests and audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      mongo:
+        image: mongo:8.0
+        ports: ['27017:27017']
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'quit(db.adminCommand({ ping: 1 }).ok ? 0 : 1)'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci --prefix backend --no-audit
+      - name: Install nginx for proxy integration checks
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends nginx
+      - run: npm test --prefix backend
+        env:
+          MONGO_INTEGRATION_URI: mongodb://127.0.0.1:27017
+          NGINX_TEST_BINARY: /usr/sbin/nginx
+      - run: npm audit --prefix backend --omit=dev --audit-level=high
+      - name: Validate Docker Compose configuration
+        run: docker compose config --quiet
+        env:
+          MONGO_PASSWORD: ci-compose-mongo-password
+          JWT_SECRET: ci-compose-jwt-secret-unused-by-tests
+  frontend:
+    name: Frontend build and audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --prefix frontend --no-audit
+      - run: npm run build --prefix frontend
+      - run: npm audit --prefix frontend --omit=dev --audit-level=high

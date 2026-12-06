@@ -1,4 +1,3 @@
-const crypto = require('crypto');
 const buckets = new Map();
 const timer = setInterval(() => { const now = Date.now(); for (const [key, value] of buckets) if (value.until < now) buckets.delete(key); }, 60000);
 timer.unref();
@@ -41,5 +40,4 @@ function security(req,res,next) {
   if (!['GET','HEAD','OPTIONS'].includes(req.method) && origin && !allowed.includes(origin)) return res.status(403).json({success:false,message:'Origin is not allowed.'});
   next();
 }
-const hashOtp = otp => crypto.createHash('sha256').update(String(otp)).digest('hex');
-module.exports = {limit, security, hashOtp};
+module.exports = {limit, security};

@@ -1,282 +1,225 @@
-const crypto = require('crypto');
-const { hashOtp } = require('../middleware/security');
 const User = require('../models/User');
 const Lead = require('../models/Lead');
 const { hasActiveMembership } = require('../models/membership');
 const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
-const {
-  validateEmail,
-  validatePhone,
-  validatePassword,
-  validateName,
-  verifyDomainHasMailServer
-} = require('../utils/validators');
+const sendEmail = require('../utils/email');
+const challenges = require('../services/accountChallenges');
+const sessions = require('../services/accountSessions');
+const { authRequestId, logAuthError, reportAuthError } = require('../utils/authErrors');
+const { validateEmail, validatePhone, validatePassword, validateName, verifyDomainHasMailServer } = require('../utils/validators');
 
-// Helper: JWT Generator (30 Days Validity)
-const generateToken = (id, email, version = 0) => {
-  return jwt.sign(
-    { id, email, version },
-    process.env.JWT_SECRET,
-    { expiresIn: '7d' }
-  );
-};
+// Use a valid dummy hash so missing accounts still perform a password check.
+const absentAccountHash = '$2b$10$3SEGfEnZ/AJ0IWuGPbe.zuh5CC1aeby/0mJI1ReNjiM1mavLPb7Pi';
+const invalidCredentials = { success: false, message: 'Invalid credentials. Please check and try again.' };
+const invalidVerification = { success: false, message: 'Invalid or expired verification code. Request a new one if needed.' };
+const invalidReset = { success: false, message: 'Invalid or expired reset code.' };
+const recoveryAcknowledgement = { success: true, message: 'If the account can be recovered, a reset code will be sent.' };
+const signupCookie = 'tameer_signup';
 
-// Helper: Brevo email sender that never throws
-const sendBrevoEmail = require('../utils/email');
+function signupCookieOptions() {
+  return { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax', path: '/api/auth' };
+}
 
-// 1. REGISTER CONTROLLER
+function signedInUser(user) {
+  return {
+    id: user._id,
+    name: user.name,
+    email: user.email,
+    phone: user.phone,
+    companyName: user.companyName,
+    isSubscribed: hasActiveMembership(user),
+    isProfileComplete: user.isProfileComplete
+  };
+}
+
 exports.register = async (req, res) => {
   try {
-    const { name, email, password, phone, companyName } = req.body;
-
-    // ---- Field-by-field validation (fail fast with a specific message) ----
+    const { name, email, password, phone, companyName } = req.body || {};
     const nameCheck = validateName(name, 'Full name');
-    if (!nameCheck.valid) {
-      return res.status(400).json({ success: false, field: 'name', message: nameCheck.message });
-    }
-
+    if (!nameCheck.valid) return res.status(400).json({ success: false, field: 'name', message: nameCheck.message });
     const emailCheck = validateEmail(email);
-    if (!emailCheck.valid) {
-      return res.status(400).json({ success: false, field: 'email', message: emailCheck.message });
-    }
-
-    // Confirm the domain can actually receive mail (catches typos like
-    // "gnail.com" or made-up domains). Cannot confirm the specific mailbox
-    // exists - that is enforced by the OTP step below.
-    const domainHasMailServer = await verifyDomainHasMailServer(emailCheck.value);
-    if (!domainHasMailServer) {
-      return res.status(400).json({
-        success: false,
-        field: 'email',
-        message: 'This email domain does not appear to accept mail. Please check for typos.'
-      });
-    }
-
+    if (!emailCheck.valid) return res.status(400).json({ success: false, field: 'email', message: emailCheck.message });
     const phoneCheck = validatePhone(phone);
-    if (!phoneCheck.valid) {
-      return res.status(400).json({ success: false, field: 'phone', message: phoneCheck.message });
-    }
-
+    if (!phoneCheck.valid) return res.status(400).json({ success: false, field: 'phone', message: phoneCheck.message });
     const passwordCheck = validatePassword(password);
-    if (!passwordCheck.valid) {
-      return res.status(400).json({ success: false, field: 'password', message: passwordCheck.message });
-    }
+    if (!passwordCheck.valid) return res.status(400).json({ success: false, field: 'password', message: passwordCheck.message });
 
-    // Company name is optional at registration but validated when supplied
-    let cleanCompanyName = '';
+    let cleanCompanyName;
     if (typeof companyName === 'string' && companyName.trim()) {
       const companyCheck = validateName(companyName, 'Workshop name');
-      if (!companyCheck.valid) {
-        return res.status(400).json({ success: false, field: 'companyName', message: companyCheck.message });
-      }
+      if (!companyCheck.valid) return res.status(400).json({ success: false, field: 'companyName', message: companyCheck.message });
       cleanCompanyName = companyCheck.value;
     }
 
-    const cleanName = nameCheck.value;
-    const cleanEmail = emailCheck.value;
-    const cleanPhone = phoneCheck.value;
-
-    // ---- Duplicate checks with precise messaging ----
-    const emailOwner = await User.findOne({ email: cleanEmail });
-    if (emailOwner && emailOwner.isVerified) {
-      return res.status(409).json({ success: false, field: 'email', message: 'This email is already registered. Please log in instead.' });
-    }
-
-    const phoneOwner = await User.findOne({ phone: cleanPhone });
-    if (phoneOwner && phoneOwner.isVerified) {
-      return res.status(409).json({ success: false, field: 'phone', message: 'This mobile number is already registered. Please log in instead.' });
-    }
-
-    // If an unverified record exists under a different id for the other field,
-    // block it so we never merge two distinct pending signups.
-    if (emailOwner && phoneOwner && !emailOwner._id.equals(phoneOwner._id)) {
-      return res.status(409).json({ success: false, message: 'This email and mobile number belong to different pending accounts. Please use a different combination.' });
-    }
-
-    const existingUser = emailOwner || phoneOwner;
-
-    // ---- OTP resend throttling (prevents email bombing / abuse) ----
-    if (existingUser && existingUser.otpExpires) {
-      const otpIssuedAt = new Date(existingUser.otpExpires).getTime() - 10 * 60 * 1000;
-      const secondsSinceLastOtp = (Date.now() - otpIssuedAt) / 1000;
-
-      if (secondsSinceLastOtp < 60) {
-        const waitSeconds = Math.ceil(60 - secondsSinceLastOtp);
-        return res.status(429).json({
-          success: false,
-          message: `Please wait ${waitSeconds} second(s) before requesting another OTP.`
-        });
+    let user = await User.findOne({ email: emailCheck.value });
+    let code;
+    if (user) {
+      if (user.isVerified) {
+        return res.status(409).json({ success: false, field: 'email', message: 'This email is already registered. Please log in instead.' });
       }
-    }
-
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(password, salt);
-
-    const otp = crypto.randomInt(100000, 1000000).toString();
-    const otpExpires = new Date(Date.now() + 10 * 60 * 1000);
-
-    let userRecord;
-
-    if (existingUser) {
-      // Unverified account: refresh its details and re-issue an OTP
-      existingUser.name = cleanName;
-      existingUser.email = cleanEmail;
-      existingUser.phone = cleanPhone;
-      if (cleanCompanyName) existingUser.companyName = cleanCompanyName;
-      existingUser.password = hashedPassword;
-      existingUser.otp = hashOtp(otp);
-      existingUser.otpPurpose = 'verify';
-      existingUser.otpExpires = otpExpires;
-      existingUser.otpAttempts = 0;
-      await existingUser.save();
-      userRecord = existingUser;
-    } else {
-      userRecord = new User({
-        name: cleanName,
-        email: cleanEmail,
-        phone: cleanPhone,
-        companyName: cleanCompanyName || undefined,
-        password: hashedPassword,
-        otp: hashOtp(otp),
-        otpPurpose: 'verify',
-        otpExpires,
-        otpAttempts: 0,
-        isVerified: false,
+      // A new signup code and its browser cookie belong to these exact credentials.
+      const challenge = await challenges.issueChallenge(user, 'verify', {
+        name: nameCheck.value,
+        phone: phoneCheck.value,
         isPhoneVerified: false,
-        isSubscribed: false,
-        isProfileComplete: false
+        ...(cleanCompanyName ? { companyName: cleanCompanyName } : {}),
+        password: await bcrypt.hash(password, 10)
       });
-      await userRecord.save();
+      if (!challenge) {
+        res.set('Retry-After', String(challenges.resendDelayMs / 1000));
+        return res.status(429).json({ success: false, message: 'Please wait a minute before requesting another verification code.' });
+      }
+      ({ user, code } = challenge);
+    } else {
+      if (!await verifyDomainHasMailServer(emailCheck.value)) {
+        return res.status(400).json({ success: false, field: 'email', message: 'This email domain does not appear to accept mail. Please check for typos.' });
+      }
+      user = new User({
+        name: nameCheck.value,
+        email: emailCheck.value,
+        phone: phoneCheck.value,
+        companyName: cleanCompanyName,
+        password: await bcrypt.hash(password, 10)
+      });
+      const challenge = challenges.newChallenge(user._id, 'verify');
+      user.set(challenge.fields);
+      code = challenge.code;
+      await user.save();
     }
 
-    const delivered = await sendBrevoEmail({
-      toEmail: cleanEmail,
-      toName: cleanName,
+    const delivered = await sendEmail({
+      toEmail: user.email,
+      toName: user.name,
       subject: 'Your Verification OTP - Tameer Fabricators',
-      htmlContent: `
-        <div style="font-family: Arial, sans-serif; padding: 20px; background: #0f172a; color: #ffffff;">
-          <h2 style="color: #f59e0b;">Tameer Fabricators Partner Verification</h2>
-          <p>Hello ${cleanName},</p>
-          <p>Your OTP for account verification is:</p>
-          <h1 style="color: #f59e0b; font-size: 32px; letter-spacing: 5px;">${otp}</h1>
-          <p>This OTP is valid for 10 minutes. If you did not request this, please ignore this email.</p>
-        </div>
-      `
+      textContent: `Your account verification code is ${code}. It expires in 10 minutes. If you did not request this, please ignore this email.`
     });
-
-    if (!delivered && process.env.NODE_ENV !== 'test') return res.status(503).json({success:false,message:'Verification email could not be delivered. Please retry registration in a minute.'});
-
-    return res.status(200).json({
-      success: true,
-      message: 'Registration successful! OTP sent to your email.',
-      email: cleanEmail,
-      // Demo OTP is only exposed outside production
-      ...(process.env.NODE_ENV === 'test' ? { demoOtp: otp } : {})
-    });
-
-  } catch (error) {
-    console.error('Registration Error:', error);
-
-    // Handle Mongo duplicate-key races gracefully
-    if (error.code === 11000) {
-      const field = Object.keys(error.keyPattern || {})[0] || 'account';
-      return res.status(409).json({ success: false, message: `This ${field} is already registered.` });
+    if (!delivered) {
+      return res.status(503).json({ success: false, message: 'Verification email could not be delivered. Please retry registration in a minute.' });
     }
-
-    return res.status(500).json({ success: false, message: 'Server error during registration. Please try again.' });
+    res.cookie(signupCookie, user.otpChallengeId, { ...signupCookieOptions(), expires: user.otpExpires });
+    return res.status(200).json({ success: true, message: 'Registration successful! OTP sent to your email.', email: user.email });
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ success: false, message: 'These details already belong to an account.' });
+    reportAuthError(res, 'auth.registration', error);
+    return res.status(503).json({ success: false, message: 'Registration is temporarily unavailable. Please try again.' });
   }
 };
 
-// 2. VERIFY OTP CONTROLLER
 exports.verifyOtp = async (req, res) => {
   try {
-    const { email, phone, otp } = req.body;
-
-    if (!otp || !/^\d{6}$/.test(String(otp).trim())) {
-      return res.status(400).json({ success: false, message: 'Please enter the 6-digit OTP.' });
+    const { email, otp } = req.body || {};
+    const emailCheck = validateEmail(email);
+    const code = typeof otp === 'string' || typeof otp === 'number' ? String(otp).trim() : '';
+    if (!emailCheck.valid || !/^\d{6}$/.test(code)) {
+      return res.status(400).json(invalidVerification);
     }
-
-    let query;
-    if (email) {
-      const emailCheck = validateEmail(email);
-      if (!emailCheck.valid) {
-        return res.status(400).json({ success: false, message: 'Invalid email address.' });
-      }
-      query = { email: emailCheck.value };
-    } else if (phone) {
-      const phoneCheck = validatePhone(phone);
-      if (!phoneCheck.valid) {
-        return res.status(400).json({ success: false, message: 'Invalid mobile number.' });
-      }
-      query = { phone: phoneCheck.value };
-    } else {
-      return res.status(400).json({ success: false, message: 'Email or mobile number is required.' });
+    const user = await User.findOne({ email: emailCheck.value, isVerified: false });
+    const filter = challenges.challengeFilter(user, 'verify');
+    if (!filter || !user.otpChallengeId || sessions.readCookie(req, signupCookie) !== user.otpChallengeId) {
+      return res.status(400).json(invalidVerification);
     }
-
-    const user = await User.findOne(query);
-
-    if (!user) {
-      return res.status(404).json({ success: false, message: 'Account not found. Please register first.' });
+    if (!challenges.matchesChallenge(user, code)) {
+      await challenges.recordWrongAttempt(filter);
+      return res.status(400).json(invalidVerification);
     }
+    const verified = await User.findOneAndUpdate(filter, {
+      $set: { isVerified: true }, $unset: challenges.clearedChallenge
+    }, { returnDocument: 'after' });
+    if (!verified) return res.status(400).json(invalidVerification);
 
-    if (user.isVerified) {
-      return res.status(400).json({ success: false, message: 'This account is already verified. Please log in.' });
-    }
-
-    // Brute-force protection: lock after 5 wrong attempts on the same OTP
-    if ((user.otpAttempts || 0) >= 5) {
-      return res.status(429).json({
-        success: false,
-        message: 'Too many incorrect attempts. Please request a new OTP.'
-      });
-    }
-
-    if (!user.otpExpires || user.otpExpires < Date.now()) {
-      return res.status(400).json({ success: false, message: 'This OTP has expired. Please request a new one.' });
-    }
-
-    if (user.otpPurpose !== 'verify' || user.otp !== hashOtp(String(otp).trim())) {
-      user.otpAttempts = (user.otpAttempts || 0) + 1;
-      await user.save();
-
-      const remaining = Math.max(0, 5 - user.otpAttempts);
-      return res.status(400).json({
-        success: false,
-        message: remaining > 0
-          ? `Incorrect OTP. ${remaining} attempt(s) remaining.`
-          : 'Too many incorrect attempts. Please request a new OTP.'
-      });
-    }
-
-    user.isVerified = true;
-    user.isPhoneVerified = false;
-    user.otp = undefined;
-    user.otpExpires = undefined;
-    user.otpAttempts = 0;
-    await user.save();
-
-    const token = generateToken(user._id, user.email, user.tokenVersion || 0);
-    res.cookie('tameer_session', token, {httpOnly:true, secure:process.env.NODE_ENV === 'production', sameSite:'lax', maxAge:7*24*60*60*1000, path:'/'});
-
-    return res.status(200).json({
-      success: true,
-      message: 'Account verified successfully!',
-      token: null,
-      user: {
-        id: user._id,
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
-        companyName: user.companyName,
-        isSubscribed: hasActiveMembership(user),
-        isProfileComplete: user.isProfileComplete
-      }
-    });
-
+    res.clearCookie(signupCookie, signupCookieOptions());
+    sessions.setSession(res, verified);
+    return res.status(200).json({ success: true, message: 'Account verified successfully!', token: null, user: signedInUser(verified) });
   } catch (error) {
-    console.error('Verify OTP Error:', error.message);
-    return res.status(500).json({ success: false, message: 'Server error during verification.' });
+    reportAuthError(res, 'auth.verification', error);
+    return res.status(503).json({ success: false, message: 'Verification is temporarily unavailable. Please try again.' });
+  }
+};
+
+async function sendRecoveryCode(email) {
+  const user = await User.findOne({ email, isVerified: true });
+  if (!user) return;
+  const challenge = await challenges.issueChallenge(user, 'reset');
+  if (!challenge) return;
+  await sendEmail({
+    toEmail: challenge.user.email,
+    toName: challenge.user.name,
+    subject: 'Reset your Tameer password',
+    textContent: `Your reset code is ${challenge.code}. It expires in 10 minutes.`
+  });
+}
+
+exports.forgotPassword = (req, res) => {
+  const emailCheck = validateEmail(req.body?.email);
+  if (!emailCheck.valid) return res.status(400).json({ success: false, message: emailCheck.message });
+
+  const requestId = authRequestId(res);
+  setImmediate(() => {
+    sendRecoveryCode(emailCheck.value).catch(error => logAuthError(requestId, 'auth.recovery.delivery', error));
+  });
+  return res.json(recoveryAcknowledgement);
+};
+
+exports.resetPassword = async (req, res) => {
+  try {
+    const { email, otp, newPassword } = req.body || {};
+    const checkedEmail = validateEmail(email);
+    const checkedPassword = validatePassword(newPassword);
+    if (!checkedPassword.valid) return res.status(400).json({ success: false, message: checkedPassword.message });
+    if (!checkedEmail.valid || typeof otp !== 'string' || !/^\d{6}$/.test(otp)) return res.status(400).json(invalidReset);
+
+    const user = await User.findOne({ email: checkedEmail.value, isVerified: true });
+    const filter = challenges.challengeFilter(user, 'reset');
+    if (!filter) return res.status(400).json(invalidReset);
+    if (!challenges.matchesChallenge(user, otp)) {
+      await challenges.recordWrongAttempt(filter);
+      return res.status(400).json(invalidReset);
+    }
+    const password = await bcrypt.hash(newPassword, 10);
+    // The password hash happens outside Mongo. Recheck expiry at the write.
+    filter.otpExpires = { $gt: new Date() };
+    const result = await User.updateOne(filter, {
+      $set: { password }, $inc: { tokenVersion: 1 }, $unset: challenges.clearedChallenge
+    });
+    if (result.modifiedCount !== 1) return res.status(400).json(invalidReset);
+
+    sessions.clearSession(res);
+    return res.json({ success: true, message: 'Password updated. Please log in.' });
+  } catch (error) {
+    reportAuthError(res, 'auth.recovery.reset', error);
+    return res.status(503).json({ success: false, message: 'Password reset is temporarily unavailable. Please try again.' });
+  }
+};
+
+exports.logout = async (req, res) => {
+  let session;
+  try {
+    session = sessions.readSession(req);
+  } catch {
+    // An invalid or expired cookie can be discarded without a database write.
+  }
+  try {
+    if (session) await sessions.revokeSession(session);
+    sessions.clearSession(res);
+    return res.json({ success: true });
+  } catch (error) {
+    reportAuthError(res, 'auth.logout', error);
+    return res.status(503).json({ success: false, message: 'Unable to log out. Please try again.' });
+  }
+};
+
+exports.updateContactPhone = async (req, res) => {
+  try {
+    const checkedPhone = validatePhone(req.body?.phone);
+    if (!checkedPhone.valid) return res.status(400).json({ success: false, field: 'phone', message: checkedPhone.message });
+    await User.updateOne({ _id: req.user.id, phone: { $ne: checkedPhone.value } }, {
+      $set: { phone: checkedPhone.value, isPhoneVerified: false }
+    });
+    return res.json({ success: true, phone: checkedPhone.value });
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ success: false, message: 'This contact number cannot be saved yet.' });
+    reportAuthError(res, 'auth.phone.update', error);
+    return res.status(503).json({ success: false, message: 'Unable to update your contact number. Please try again.' });
   }
 };
 
@@ -361,74 +304,42 @@ exports.completeProfile = async (req, res) => {
     });
 
   } catch (error) {
-    console.error('Complete Profile Error:', error);
-    return res.status(500).json({ success: false, message: error.message || 'Server error while updating profile' });
+    if (error.name === 'ValidationError') return res.status(400).json({ success: false, message: 'Please check your workshop profile details.' });
+    reportAuthError(res, 'auth.profile.update', error);
+    return res.status(503).json({ success: false, message: 'Unable to update your profile. Please try again.' });
   }
 };
 
-// 5. LOGIN CONTROLLER
 exports.login = async (req, res) => {
   try {
-    const { email, phone, password } = req.body;
-
+    const { email, phone, password } = req.body || {};
+    // Existing credentials may predate the UTF-8 byte limit for new passwords.
     if (typeof password !== 'string' || password.length > 72 || !password) {
-      return res.status(400).json({ success: false, message: 'Password is required.' });
+      return res.status(400).json({ success: false, message: 'Enter your sign-in details.' });
     }
-
     let query;
     if (email) {
-      const emailCheck = validateEmail(email);
-      if (!emailCheck.valid) {
-        return res.status(400).json({ success: false, message: 'Invalid email or password.' });
-      }
-      query = { email: emailCheck.value };
-    } else if (phone) {
-      const phoneCheck = validatePhone(phone);
-      if (!phoneCheck.valid) {
-        return res.status(400).json({ success: false, message: 'Invalid mobile number or password.' });
-      }
-      query = { phone: phoneCheck.value };
+      const checkedEmail = validateEmail(email);
+      if (!checkedEmail.valid) return res.status(400).json(invalidCredentials);
+      query = { email: checkedEmail.value };
     } else {
-      return res.status(400).json({ success: false, message: 'Email or mobile number is required.' });
+      const checkedPhone = validatePhone(phone);
+      if (!checkedPhone.valid) return res.status(400).json(invalidCredentials);
+      query = { phone: checkedPhone.value, isPhoneVerified: true };
     }
 
     const user = await User.findOne(query);
-
-    // Generic message on purpose: never reveal whether the account exists
-    if (!user) {
-      return res.status(401).json({ success: false, message: 'Invalid credentials. Please check and try again.' });
-    }
-
+    const isMatch = await bcrypt.compare(password, user?.password || absentAccountHash);
+    if (!user || !isMatch) return res.status(401).json(invalidCredentials);
     if (!user.isVerified) {
-      return res.status(403).json({ success: false, message: 'Please verify your account via OTP first.' });
+      return res.status(403).json({ success: false, message: 'Please verify your email first. You can request another code from registration.' });
     }
 
-    const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) {
-      return res.status(401).json({ success: false, message: 'Invalid credentials. Please check and try again.' });
-    }
-
-    const token = generateToken(user._id, user.email, user.tokenVersion || 0);
-    res.cookie('tameer_session', token, {httpOnly:true, secure:process.env.NODE_ENV === 'production', sameSite:'lax', maxAge:7*24*60*60*1000, path:'/'});
-
-    return res.status(200).json({
-      success: true,
-      message: 'Login successful!',
-      token: null,
-      user: {
-        id: user._id,
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
-        companyName: user.companyName,
-        isSubscribed: hasActiveMembership(user),
-        isProfileComplete: user.isProfileComplete
-      }
-    });
-
+    sessions.setSession(res, user);
+    return res.status(200).json({ success: true, message: 'Login successful!', token: null, user: signedInUser(user) });
   } catch (error) {
-    console.error('Login Error:', error.message);
-    return res.status(500).json({ success: false, message: 'Server error during login.' });
+    reportAuthError(res, 'auth.login', error);
+    return res.status(503).json({ success: false, message: 'Sign-in is temporarily unavailable. Please try again.' });
   }
 };
 
@@ -442,7 +353,8 @@ exports.getProfile = async (req, res) => {
     }
     return res.status(200).json({ success: true, user: { ...user.toJSON(), isSubscribed: hasActiveMembership(user) } });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message });
+    reportAuthError(res, 'auth.profile.lookup', error);
+    return res.status(503).json({ success: false, message: 'Unable to load your profile. Please try again.' });
   }
 };
 
@@ -484,8 +396,9 @@ exports.updatePrice = async (req, res) => {
     });
 
   } catch (error) {
-    console.error('Update Price Error:', error);
-    return res.status(500).json({ success: false, message: error.message || 'Server error while updating price' });
+    if (error.name === 'ValidationError') return res.status(400).json({ success: false, message: 'Please enter a valid workshop price.' });
+    reportAuthError(res, 'auth.price.update', error);
+    return res.status(503).json({ success: false, message: 'Unable to update the price. Please try again.' });
   }
 };
 
@@ -504,7 +417,7 @@ exports.getMyLeads = async (req, res) => {
     });
 
   } catch (error) {
-    console.error('Get My Leads Error:', error);
-    return res.status(500).json({ success: false, message: error.message || 'Server error while fetching leads' });
+    reportAuthError(res, 'auth.leads.lookup', error);
+    return res.status(503).json({ success: false, message: 'Unable to load your leads. Please try again.' });
   }
 };

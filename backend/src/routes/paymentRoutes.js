@@ -2,7 +2,9 @@ const { Router } = require('express');
 const auth = require('../middleware/verifyToken');
 const razorpay = require('../services/razorpay');
 const membership = require('../services/membership');
+const { recordPaymentEvent } = require('../services/membershipPaymentEvents');
 const { TRIAL_PRICE_PAISE } = require('../models/membership');
+const { reportRequestFailure } = require('../utils/operationalErrors');
 
 const router = Router();
 const unavailable = { success: false, message: 'Razorpay checkout is currently unavailable. Please try again later.' };
@@ -26,8 +28,8 @@ router.post('/membership/checkout', auth, async (req, res) => {
     const result = await membership.startCheckout(config, req.user.id);
     if (!result) return res.status(403).json(ineligible);
     res.json({ success: true, ...result });
-  } catch {
-    console.error('Could not create or recover Razorpay checkout');
+  } catch (error) {
+    reportRequestFailure(res, 'membership.checkout_failed', error);
     res.status(502).json(retry);
   }
 });
@@ -39,8 +41,8 @@ router.post('/membership/status', auth, async (req, res) => {
     if (!user) return res.status(403).json(ineligible);
     const result = await membership.membershipStatus(config, user);
     res.json({ success: true, ...result });
-  } catch {
-    console.error('Could not reconcile Razorpay membership payment');
+  } catch (error) {
+    reportRequestFailure(res, 'membership.status_failed', error);
     res.status(502).json(retry);
   }
 });
@@ -60,10 +62,14 @@ async function razorpayWebhook(req, res) {
   }
 
   try {
-    if (event?.event === 'payment_link.paid') await membership.applyPaidWebhook(event);
+    const type = event?.event;
+    if (type === 'payment_link.paid') await membership.applyPaidWebhook(event);
+    if (type === 'refund.processed' || (typeof type === 'string' && type.startsWith('payment.dispute.'))) {
+      await recordPaymentEvent(event);
+    }
     res.sendStatus(204);
-  } catch {
-    console.error('Could not process Razorpay membership webhook');
+  } catch (error) {
+    reportRequestFailure(res, 'membership.webhook_failed', error);
     res.sendStatus(503);
   }
 }

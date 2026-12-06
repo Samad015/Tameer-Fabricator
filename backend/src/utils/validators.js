@@ -110,8 +110,8 @@ const validatePassword = (password) => {
     return { valid: false, message: 'Password must be at least 8 characters long.' };
   }
 
-  if (password.length > 72) {
-    return { valid: false, message: 'Password must be under 72 characters.' };
+  if (Buffer.byteLength(password, 'utf8') > 72) {
+    return { valid: false, message: 'Password must be at most 72 UTF-8 bytes. Use a shorter password if it contains multibyte characters.' };
   }
 
   if (!/[A-Z]/.test(password)) {

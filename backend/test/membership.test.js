@@ -6,6 +6,8 @@ const jwt = require('jsonwebtoken');
 const User = require('../src/models/User');
 const listedDealer = require('../src/models/listedDealer');
 const { hasActiveMembership } = require('../src/models/membership');
+const MembershipPaymentEvent = require('../src/models/MembershipPaymentEvent');
+const { reconcilePendingCheckouts } = require('../src/services/membership');
 
 const env = {
   JWT_SECRET: 'membership-test-session-secret-0123456789',
@@ -79,6 +81,9 @@ function matchesFilter(user, filter) {
     return Object.entries(expected).every(([operator, value]) => {
       if (operator === '$exists') return (actual !== undefined) === value;
       if (operator === '$gt') return actual > value;
+      if (operator === '$lte') return actual <= value;
+      if (operator === '$ne') return actual !== value;
+      if (operator === '$type') return typeof actual === value;
       assert.fail(`Unsupported filter operator ${operator}`);
     });
   });
@@ -86,6 +91,13 @@ function matchesFilter(user, filter) {
 
 function mockMembershipStore(t, ...users) {
   mockUsers(t, ...users);
+  const events = new Map();
+  t.mock.method(MembershipPaymentEvent, 'updateOne', async ({ _id }, update) => {
+    if (!events.has(_id)) events.set(_id, update.$setOnInsert);
+  });
+  t.mock.method(MembershipPaymentEvent, 'find', query => ({
+    lean: async () => [...events.values()].filter(event => Object.entries(query).every(([key, value]) => event[key] === value))
+  }));
   const find = query => users.find(user => matchesFilter(user, query));
   t.mock.method(User, 'findOne', async query => copy(find(query)));
   t.mock.method(User, 'findOneAndUpdate', async (query, update) => {
@@ -98,6 +110,9 @@ function mockMembershipStore(t, ...users) {
     const user = find(query);
     if (!user) return { modifiedCount: 0 };
     if (update.$set) user.set(update.$set);
+    for (const [path, value] of Object.entries(update.$max || {})) {
+      if (user.get(path) === undefined || user.get(path) < value) user.set(path, value);
+    }
     if (update.$unset?.membershipCheckout) user.set('membershipCheckout', undefined);
     return { modifiedCount: 1 };
   });
@@ -496,4 +511,85 @@ test('the workshop and public directory exclude free-only grants and retain acti
     assert.equal(hasActiveMembership(user), active);
     assert.equal(matchesFilter(user, listedDealer()), active);
   }
+});
+
+function refundEvent(id, amount, paymentAmount = trialAmount) {
+  return {
+    event: 'refund.processed', created_at: paidAt + 120,
+    payload: {
+      payment: { entity: { id: paymentId, amount: paymentAmount, currency: 'INR', captured: true } },
+      refund: { entity: { id, payment_id: paymentId, amount, currency: 'INR', status: 'processed' } }
+    }
+  };
+}
+
+function disputeEvent(outcome, createdAt) {
+  return {
+    event: `payment.dispute.${outcome}`, created_at: createdAt,
+    payload: {
+      payment: { entity: { id: paymentId, amount: trialAmount, currency: 'INR' } },
+      dispute: { entity: { id: 'disp_TestMembership', payment_id: paymentId, currency: 'INR', amount: trialAmount } }
+    }
+  };
+}
+
+test('distinct processed refunds affect the receipt once and preserve another valid membership', async t => {
+  const owner = dealer(dealerId, {
+    isSubscribed: true, isProfileComplete: true,
+    earlyAccessStartedAt: new Date(paidAt * 1000),
+    membershipContribution: { paymentId, amountPaise: trialAmount },
+    subscriptionDetails: { paymentId: 'pay_LegacyOther', expiresAt: new Date(Date.now() + 60_000) }
+  });
+  mockMembershipStore(t, owner);
+  const partial = refundEvent('rfnd_Partial', 25);
+  assert.equal((await webhook(partial)).status, 204);
+  assert.equal((await webhook(partial)).status, 204);
+  assert.equal(owner.membershipContribution.refundedPaise, 25);
+  assert.equal(owner.membershipContribution.paymentReversed, false);
+  assert.equal((await webhook(refundEvent('rfnd_Remainder', 75))).status, 204);
+  assert.equal(owner.membershipContribution.refundedPaise, 100);
+  assert.equal(owner.membershipContribution.paymentReversed, true);
+  assert.equal(hasActiveMembership(owner), true);
+  owner.set('subscriptionDetails.expiresAt', new Date(paidAt * 1000));
+  assert.equal(hasActiveMembership(owner), false);
+  assert.equal(matchesFilter(owner, listedDealer()), false);
+});
+
+test('a terminal dispute known before payment confirmation reverses only that receipt', async t => {
+  const owner = dealer(dealerId, {
+    isProfileComplete: true,
+    membershipCheckout: { reference, expiresAt: new Date(Date.now() + 60_000), amountPaise: trialAmount }
+  });
+  mockMembershipStore(t, owner);
+  assert.equal((await webhook(disputeEvent('lost', paidAt + 120))).status, 204);
+  assert.equal((await webhook(paidEvent(reference))).status, 204);
+  assert.equal((await webhook(disputeEvent('created', paidAt + 30))).status, 204);
+  assert.equal(owner.membershipContribution.paymentReversed, true);
+  assert.equal(hasActiveMembership(owner), false);
+  assert.deepEqual(await (await post(statusPath, { id: dealerId })).json(), { success: true, active: false, pending: false, paid: false });
+});
+
+test('won disputes preserve workshop eligibility', async t => {
+  const owner = dealer(dealerId, {
+    isSubscribed: true, isProfileComplete: true, membershipContribution: { paymentId, amountPaise: trialAmount }
+  });
+  mockMembershipStore(t, owner);
+  assert.equal((await webhook(disputeEvent('won', paidAt + 120))).status, 204);
+  assert.equal((await webhook(disputeEvent('created', paidAt + 30))).status, 204);
+  assert.equal(hasActiveMembership(owner), true);
+  assert.equal(matchesFilter(owner, listedDealer()), true);
+});
+
+test('the scheduled sweep recovers a captured checkout without a browser session or webhook', async t => {
+  const owner = dealer(dealerId, { membershipCheckout: { reference, expiresAt: new Date(Date.now() + 60_000), amountPaise: trialAmount } });
+  const expired = dealer(otherDealerId, { membershipCheckout: { reference: 'tameer_a123456789abcdef0123456789abcdef', expiresAt: new Date(paidAt * 1000), amountPaise: trialAmount } });
+  mockMembershipStore(t, owner, expired);
+  mockGateway(t, url => {
+    if (url.pathname === '/v1/payment_links') return { payment_links: url.searchParams.get('reference_id') === reference ? [payLink(reference)] : [] };
+    return payLink(reference, trialAmount, { payments: [{ payment_id: paymentId, amount: trialAmount, status: 'captured', created_at: paidAt }] });
+  });
+  assert.deepEqual(await reconcilePendingCheckouts({}), { checked: 2, paid: 1, closed: 1, overdue: 1, failed: 0 });
+  assert.equal(hasActiveMembership(owner), true);
+  assert.equal(hasActiveMembership(expired), false);
+  assert.deepEqual(await reconcilePendingCheckouts({}), { checked: 0, paid: 0, closed: 0, overdue: 0, failed: 0 });
 });

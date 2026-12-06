@@ -2,6 +2,7 @@ const listedDealer = require('../models/listedDealer');
 const router = require('express').Router();
 const mongoose = require('mongoose');
 const User = require('../models/User');
+const { reportRequestFailure } = require('../utils/operationalErrors');
 
 // PUBLIC DEALER SEARCH API
 router.get('/search', async (req, res) => {
@@ -34,7 +35,7 @@ router.get('/search', async (req, res) => {
       dealers
     });
   } catch (error) {
-    console.error('Dealer Search Error:', error);
+    reportRequestFailure(res, 'dealer.search_failed', error);
     return res.status(500).json({ success: false, message: 'Server error while searching dealers.' });
   }
 });
@@ -50,7 +51,7 @@ router.get('/:id', async (req, res) => {
 
     return res.status(200).json({ success: true, dealer });
   } catch (error) {
-    console.error('Single Dealer Fetch Error:', error);
+    reportRequestFailure(res, 'dealer.read_failed', error);
     return res.status(500).json({ success: false, message: 'Server error fetching dealer profile.' });
   }
 });

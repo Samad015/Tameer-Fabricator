@@ -1,12 +1,13 @@
-const {test,before,after}=require('node:test');
+const {test,before,after,mock}=require('node:test');
 const assert=require('node:assert/strict');
 process.env.JWT_SECRET='test-secret-that-is-longer-than-32-characters';
 const User=require('../src/models/User');
 const Lead=require('../src/models/Lead');
+const AuthRateBucket=require('../src/models/AuthRateBucket');
 const jwt=require('jsonwebtoken');
 let server,origin;
-before(async()=>{server=require('../server').listen(0);await new Promise(r=>server.once('listening',r));origin=`http://127.0.0.1:${server.address().port}`;});
-after(()=>server.close());
+before(async()=>{mock.method(AuthRateBucket,'findOneAndUpdate',async()=>({count:1}));server=require('../server').listen(0);await new Promise(r=>server.once('listening',r));origin=`http://127.0.0.1:${server.address().port}`;});
+after(()=>{mock.restoreAll();server.close();});
 const post=(path,body,headers={})=>fetch(origin+path,{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(body)});
 test('rejects Mongo operator injection before DB access',async()=>{const r=await post('/api/auth/login',{email:{$ne:null},password:'anything'});assert.equal(r.status,400);});
 test('rejects untrusted mutating origin',async()=>{const r=await post('/api/contact',{name:'Test User',phone:'9876543210'},{Origin:'https://attacker.example'});assert.equal(r.status,403);});

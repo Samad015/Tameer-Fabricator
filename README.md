@@ -40,7 +40,7 @@ npm run dev
 
 In a separate terminal, run `npm run dev --prefix frontend`. Open http://localhost:5173. Vite proxies `/api` to port 5001. Use the same origin for frontend and API; cookies use SameSite=Lax. Existing localStorage JWTs are discarded and users must log in again.
 
-Configure Brevo SMTP (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `EMAIL_USER`) or `BREVO_API_KEY` plus `EMAIL_USER`. OTP registration returns a delivery error if email cannot be sent. Verification codes are never printed or returned except in `NODE_ENV=test` responses. Email verification does not falsely mark a phone as verified.
+Set `EMAIL_USER` and configure either complete SMTP settings (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`) or `BREVO_API_KEY`. Complete SMTP settings take precedence when both providers are configured. An incomplete SMTP setup uses Brevo when an API key is available. OTP registration returns a delivery error if email cannot be sent. Verification codes are never printed or returned except in `NODE_ENV=test` responses. Email verification does not falsely mark a phone as verified.
 
 ## Docker
 
@@ -50,7 +50,9 @@ cp .env.example .env
 docker compose up --build -d
 ```
 
-Open http://localhost:8080. MongoDB and the backend have no published host ports. Compose defaults to development mode for local HTTP cookie testing. Production requires `NODE_ENV=production`, the exact HTTPS origin in `CORS_ORIGINS`, real email credentials, TLS termination in front of nginx, database backups and monitoring. Secure cookies require HTTPS. `TRUST_PROXY=1` assumes the included nginx is the only proxy directly reaching Express.
+Open http://localhost:8080. MongoDB and the backend have no published host ports. Compose defaults to development mode for local HTTP cookie testing. Production requires `NODE_ENV=production`, the exact HTTPS origin in `CORS_ORIGINS`, real email credentials, TLS termination in front of nginx, database backups and monitoring. Secure cookies require HTTPS.
+
+For TLS termination in front of nginx, set `TRUSTED_TLS_PROXY_CIDR` to the edge proxy's address or a dedicated CIDR as nginx sees it. Configure the TLS proxy to overwrite `X-Forwarded-For` with the verified client address before it forwards a request. Leave the variable blank for direct local traffic. Express accepts nginx's forwarded address only from the exact Compose frontend address. If the default network conflicts with an existing network, set `DOCKER_INTERNAL_SUBNET` and a matching `DOCKER_FRONTEND_IP` together.
 
 Docker has not been executed in the authoring environment because the Docker CLI is unavailable. Validate on the deployment host with `docker compose config`, `docker compose up --build`, `docker compose ps` and an end-to-end inquiry before release. Image tags should be pinned to approved digests by the deployment pipeline.
 
@@ -71,6 +73,12 @@ Verified dealers pay ₹1 once through Razorpay to start the workshop membership
 
 [Razorpay Payment Links](https://razorpay.com/docs/payments/payment-links/) · [Razorpay webhooks](https://razorpay.com/docs/webhooks/validate-test/)
 
+### Recovering payments and handling reversals
+
+Set the Razorpay webhook to receive `payment_link.paid`, `refund.processed` and the `payment.dispute.*` events documented by Razorpay. The backend keeps completed partial refunds and dispute outcomes in its payment event records. A full refund or a lost dispute reverses the corresponding workshop entitlement. Partial refunds and open, won or closed disputes leave access unchanged. A separate valid membership continues to grant access. Support can review the payment and any reversal in Razorpay using the saved payment ID. Avoid posting payment IDs, receipt details or customer data in public tickets.
+
+The backend periodically rechecks stale pending checkouts. The same bounded recovery pass is available through `node backend/scripts/reconcile-payments.js` using the backend environment. Use a scheduled job if the web service can sleep. Monitor the `membership.reconciliation` counters for `paid`, `overdue` and `failed` to spot provider delivery problems. The recovery pass only reads existing Razorpay links and does not start new payments.
+
 ## Validation
 
 ```sh
@@ -80,13 +88,29 @@ npm run build --prefix frontend
 
 The security regression suite uses temporary HTTP listeners and mocked database methods; it does not claim MongoDB integration coverage. It verifies operator injection, origin rejection, the verified-account OTP bypass, expired JWTs, blocked unverified payments, private-field serialization, invalid dealer IDs, callback persistence, invalid location coordinates, API 404s and the provider fallback.
 
+## Quote delivery and recovery
+
+The API saves each inquiry and its notification jobs together in MongoDB. The backend sends one email to the site inbox for a general inquiry. A workshop inquiry goes to the workshop and the separate site inbox, with a single notification when both addresses match. Set `LEAD_INBOX_EMAIL` if the site inbox differs from `EMAIL_USER`.
+
+An operator with backend database access can run these commands from the repository root. Inside the backend container, use `scripts/lead-delivery.js` in place of `backend/scripts/lead-delivery.js`.
+
+```sh
+node backend/scripts/lead-delivery.js list
+node backend/scripts/lead-delivery.js list <before-id>
+node backend/scripts/lead-delivery.js show <lead-id>
+node backend/scripts/lead-delivery.js retry <lead-id>
+```
+
+`list` shows general inquiries and failed notifications, newest first. An empty result means no matching inquiries. `show` includes customer contact details for private follow-up. `retry` requeues failed deliveries and can queue a general inquiry saved before delivery tracking. For older inquiries, check whether the email already reached the inbox before requeuing it. Keep inquiry details out of public tickets and shared logs.
+
+On rollout, verify a synthetic general inquiry and a workshop inquiry reach the configured test inboxes. Monitor `lead_delivery_failed` and `lead_delivery_poll_failed` in the backend logs. If the worker stops after the email provider accepts a message, recovery can send that email again. The original inquiry remains a single stored record.
+
 ## Release dependencies and limits
 
 - Existing memberships with a recorded expiry are active until that date. Grandfathered memberships and accounts with a recorded captured launch payment retain access. Dealers who only started the earlier free-access flow must complete the paid trial.
 - Pre-change pending OTPs must be reissued because codes are now hashed. Password resets invalidate older session versions; ordinary logout clears the browser cookie.
 - Rate limiting and geocoder cache are process-local. Use a shared store or gateway limits before running multiple backend replicas. The supplied deployment targets one backend replica.
 - Lead and dealer listings are capped at 100. Add pagination before larger datasets need it.
-- Inquiry email is best-effort after MongoDB persistence. Add a durable queue and retry monitoring if guaranteed notification delivery is required.
 - Browser visual QA could not complete because the browser tool returned a session ownership error. Check mobile/desktop pages and contrast before release. No live MongoDB, email delivery, payment or container deployment was verified in this environment.
 
 ## Gemini website assistant
